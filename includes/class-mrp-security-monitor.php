@@ -22,6 +22,12 @@ class MRP_Security_Monitor {
 	const WINDOW = 600; // 10 minutes.
 
 	/**
+	 * Most brute-force entries written per day. Anyone can trigger these without
+	 * logging in, so a distributed attack must not be able to fill the database.
+	 */
+	const MAX_ENTRIES_PER_DAY = 200;
+
+	/**
 	 * Register hooks.
 	 */
 	public function init() {
@@ -44,10 +50,9 @@ class MRP_Security_Monitor {
 	 */
 	public function handle_failed_login( $username, $error = null ) {
 		$ip       = $this->get_ip();
-		$key      = 'mrp_fail_' . md5( $ip );
-		$attempts = (int) get_transient( $key );
-		$attempts++;
-		set_transient( $key, $attempts, self::WINDOW );
+		$username = $this->clean_username( $username );
+		$hash     = md5( $this->network_of( $ip ) );
+		$attempts = $this->count_attempt( 'mrp_fail_' . $hash );
 
 		// Determine the reason (incorrect username/email vs incorrect password).
 		$reason = 'failed';
@@ -64,33 +69,121 @@ class MRP_Security_Monitor {
 		// the slug used everywhere else, e.g. current_time('Y_m')).
 		$month_slug = current_time( 'Y_m' );
 		$month_key  = 'mrp_failed_logins_' . $month_slug;
-		$monthly    = (int) get_option( $month_key, 0 );
-		update_option( $month_key, $monthly + 1, false );
+		$this->increment_option( $month_key );
 
 		// Optional per-reason breakdown counters.
 		$reason_key = 'mrp_failed_' . $reason . '_' . $month_slug;
-		update_option( $reason_key, (int) get_option( $reason_key, 0 ) + 1, false );
+		$this->increment_option( $reason_key );
 
-		if ( $attempts === self::BRUTEFORCE_THRESHOLD ) {
+		if ( $attempts < self::BRUTEFORCE_THRESHOLD ) {
+			return;
+		}
+
+		// One entry per attack: the flag lives for as long as attempts keep coming.
+		// Simultaneous requests can jump past the threshold, so don't test for "=".
+		$flag   = 'mrp_flagged_' . $hash;
+		$logged = get_transient( $flag );
+		set_transient( $flag, 1, self::WINDOW );
+
+		$today = $logged ? 0 : MRP_Logger::count_auto_since( 'bruteforce', current_time( 'Y-m-d 00:00:00' ) );
+		if ( ! $logged && $today < self::MAX_ENTRIES_PER_DAY ) {
+			$is_last = self::MAX_ENTRIES_PER_DAY - 1 === $today;
 			MRP_Logger::add(
 				array(
 					'log_type'    => 'bruteforce',
-					'title'       => sprintf( 'Brute-force attempt blocked from %s', $ip ),
+					'title'       => sprintf( 'Brute-force attempt detected from %s', $ip ),
 					'description' => sprintf(
 						'%d failed login attempts detected within %d minutes (last username tried: "%s"). Flagged automatically.',
 						$attempts,
 						self::WINDOW / 60,
-						sanitize_text_field( $username )
-					),
+						$username
+					) . ( $is_last ? ' Daily limit reached: further attacks today only count towards failed logins.' : '' ),
 					'severity'    => 'high',
 					'source'      => 'auto',
 					'meta'        => array(
 						'ip'       => $ip,
-						'username' => sanitize_text_field( $username ),
+						'username' => $username,
 						'attempts' => $attempts,
 					),
 				)
 			);
+		}
+	}
+
+	/**
+	 * Make an attempted username safe to store. It is attacker-controlled, and one
+	 * that is too long would make the insert fail and keep the attack out of the log.
+	 *
+	 * @param mixed $username Attempted username/email.
+	 * @return string
+	 */
+	protected function clean_username( $username ) {
+		return is_string( $username ) ? substr( sanitize_user( substr( $username, 0, 200 ), true ), 0, 60 ) : '';
+	}
+
+	/**
+	 * What attempts are counted against: the address itself for IPv4, the /64 for
+	 * IPv6, because a single IPv6 customer can switch between all addresses in it.
+	 *
+	 * @param string $ip IP address.
+	 * @return string
+	 */
+	protected function network_of( $ip ) {
+		$bin = @inet_pton( $ip );
+		if ( false === $bin || 16 !== strlen( $bin ) ) {
+			return $ip;
+		}
+		// IPv4 written as IPv6 (::ffff:1.2.3.4) is still a single IPv4 address.
+		if ( str_repeat( "\0", 10 ) . "\xff\xff" === substr( $bin, 0, 12 ) ) {
+			return inet_ntop( substr( $bin, 12 ) );
+		}
+		return inet_ntop( substr( $bin, 0, 8 ) . str_repeat( "\0", 8 ) ) . '/64';
+	}
+
+	/**
+	 * Add one to a transient counter and restart its expiry. The increment is
+	 * atomic, so parallel login attempts can't overwrite each other's count.
+	 *
+	 * @param string $key Transient name.
+	 * @return int New count.
+	 */
+	protected function count_attempt( $key ) {
+		if ( wp_using_ext_object_cache() ) {
+			// Only one of several simultaneous first attempts can add the counter.
+			if ( wp_cache_add( $key, 1, 'transient', self::WINDOW ) ) {
+				return 1;
+			}
+			$count = max( 1, (int) wp_cache_incr( $key, 1, 'transient' ) );
+			set_transient( $key, $count, self::WINDOW );
+			return $count;
+		}
+		get_transient( $key ); // Clears the counter if it has expired.
+		$this->increment_option( '_transient_' . $key );
+		update_option( '_transient_timeout_' . $key, time() + self::WINDOW, false );
+		return (int) get_option( '_transient_' . $key );
+	}
+
+	/**
+	 * Atomically add one to a numeric option, creating it if needed.
+	 *
+	 * @param string $name Option name.
+	 */
+	protected function increment_option( $name ) {
+		global $wpdb;
+		$wpdb->query(
+			$wpdb->prepare(
+				"INSERT INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, '1', 'no')
+				ON DUPLICATE KEY UPDATE option_value = option_value + 1",
+				$name
+			)
+		);
+
+		// The query went around the options API, so drop what it has cached.
+		wp_cache_delete( $name, 'options' );
+		$notoptions = wp_cache_get( 'notoptions', 'options' );
+		if ( is_array( $notoptions ) && isset( $notoptions[ $name ] ) ) {
+			unset( $notoptions[ $name ] );
+			wp_cache_set( 'notoptions', $notoptions, 'options' );
 		}
 	}
 

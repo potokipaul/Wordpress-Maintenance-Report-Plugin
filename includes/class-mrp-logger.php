@@ -19,7 +19,7 @@ class MRP_Logger {
 	public static function types() {
 		return array(
 			'security_fix'  => __( 'Security Fix', 'maintenance-report-pro' ),
-			'bruteforce'    => __( 'Brute-force Blocked', 'maintenance-report-pro' ),
+			'bruteforce'    => __( 'Brute-force Attempt', 'maintenance-report-pro' ),
 			'malware'       => __( 'Malware Removed', 'maintenance-report-pro' ),
 			'backup'        => __( 'Backup Performed', 'maintenance-report-pro' ),
 			'optimization'  => __( 'Performance / Optimization', 'maintenance-report-pro' ),
@@ -68,12 +68,13 @@ class MRP_Logger {
 			$data['meta'] = wp_json_encode( $data['meta'] );
 		}
 
+		// Over-long values would make the whole insert fail.
 		$inserted = $wpdb->insert(
 			$table,
 			array(
 				'log_type'    => sanitize_text_field( $data['log_type'] ),
-				'title'       => sanitize_text_field( $data['title'] ),
-				'description' => sanitize_textarea_field( $data['description'] ),
+				'title'       => mb_substr( sanitize_text_field( $data['title'] ), 0, 255 ),
+				'description' => mb_substr( sanitize_textarea_field( $data['description'] ), 0, 10000 ),
 				'severity'    => sanitize_text_field( $data['severity'] ),
 				'source'      => sanitize_text_field( $data['source'] ),
 				'meta'        => $data['meta'],
@@ -95,6 +96,51 @@ class MRP_Logger {
 		global $wpdb;
 		$table = $wpdb->prefix . 'mrp_logs';
 		return (bool) $wpdb->delete( $table, array( 'id' => absint( $id ) ), array( '%d' ) );
+	}
+
+	/**
+	 * Delete several log entries at once.
+	 *
+	 * @param int[] $ids Log IDs.
+	 * @return int Number of entries deleted.
+	 */
+	public static function delete_many( $ids ) {
+		global $wpdb;
+		$ids = array_unique( array_filter( array_map( 'absint', (array) $ids ) ) );
+		if ( empty( $ids ) ) {
+			return 0;
+		}
+		$table        = $wpdb->prefix . 'mrp_logs';
+		$placeholders = implode( ',', array_fill( 0, count( $ids ), '%d' ) );
+		return (int) $wpdb->query( $wpdb->prepare( "DELETE FROM {$table} WHERE id IN ({$placeholders})", array_values( $ids ) ) );
+	}
+
+	/**
+	 * Total number of log entries.
+	 *
+	 * @return int
+	 */
+	public static function count_all() {
+		global $wpdb;
+		return (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->prefix}mrp_logs" );
+	}
+
+	/**
+	 * Number of automatic entries of a type since a date.
+	 *
+	 * @param string $type  Log type.
+	 * @param string $since Y-m-d H:i:s.
+	 * @return int
+	 */
+	public static function count_auto_since( $type, $since ) {
+		global $wpdb;
+		return (int) $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT COUNT(*) FROM {$wpdb->prefix}mrp_logs WHERE source = 'auto' AND log_type = %s AND logged_at >= %s",
+				$type,
+				$since
+			)
+		);
 	}
 
 	/**
@@ -130,13 +176,14 @@ class MRP_Logger {
 	/**
 	 * Get the most recent logs (for dashboard listing).
 	 *
-	 * @param int $limit Number of rows.
+	 * @param int $limit  Number of rows.
+	 * @param int $offset Rows to skip.
 	 * @return array
 	 */
-	public static function get_recent( $limit = 50 ) {
+	public static function get_recent( $limit = 50, $offset = 0 ) {
 		global $wpdb;
 		$table = $wpdb->prefix . 'mrp_logs';
-		$sql   = $wpdb->prepare( "SELECT * FROM {$table} ORDER BY logged_at DESC LIMIT %d", $limit );
+		$sql   = $wpdb->prepare( "SELECT * FROM {$table} ORDER BY logged_at DESC, id DESC LIMIT %d OFFSET %d", $limit, $offset );
 		return $wpdb->get_results( $sql, ARRAY_A );
 	}
 

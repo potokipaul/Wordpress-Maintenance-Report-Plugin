@@ -20,7 +20,7 @@ class MRP_Mailer {
 	 */
 	public function send( $data, $html ) {
 		$settings   = wp_parse_args( get_option( 'mrp_settings', array() ), MRP_Activator::default_settings() );
-		$recipients = array_filter( array_map( 'trim', explode( ',', $settings['recipients'] ) ) );
+		$recipients = array_filter( array_map( 'trim', explode( ',', $settings['recipients'] ) ), 'is_email' );
 
 		if ( empty( $recipients ) ) {
 			return false;
@@ -33,9 +33,12 @@ class MRP_Mailer {
 			$data['period']['label']
 		);
 
+		// These characters would let the name add headers or replace the sender address.
+		$from_name = trim( preg_replace( '/[\x00-\x1F\x7F<>"]+/', ' ', $settings['company_name'] ) );
+
 		$headers = array(
 			'Content-Type: text/html; charset=UTF-8',
-			sprintf( 'From: %s <%s>', $settings['company_name'], get_option( 'admin_email' ) ),
+			sprintf( 'From: %s <%s>', $from_name, get_option( 'admin_email' ) ),
 		);
 
 		$sent = wp_mail( $recipients, $subject, $html, $headers );

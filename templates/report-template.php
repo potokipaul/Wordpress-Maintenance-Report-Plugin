@@ -7,7 +7,6 @@
  * @var array  $data    Collected report data.
  * @var array  $s       Settings.
  * @var string $primary Primary color.
- * @var string $accent  Accent color.
  *
  * @package MaintenanceReportPro
  */
@@ -27,8 +26,8 @@ $logs     = $data['logs'];
 $uptime   = isset( $data['uptime'] ) ? $data['uptime'] : array( 'percent' => 100, 'downtime_minutes' => 0, 'incidents' => 0, 'monitoring' => false );
 $uptime_events = isset( $data['uptime_events'] ) ? $data['uptime_events'] : array();
 
-// Health color.
-$health_color = $health['score'] >= 90 ? $accent : ( $health['score'] >= 75 ? '#f59e0b' : '#ef4444' );
+// Health color: green, amber or red, whatever the brand color is.
+$health_color = $health['score'] >= 90 ? '#10b981' : ( $health['score'] >= 75 ? '#f59e0b' : '#ef4444' );
 
 // Content chart data.
 $content_chart = array();
@@ -42,303 +41,359 @@ if ( $content['comments'] > 0 ) {
 	$content_chart[] = array( 'label' => __( 'Comments', 'maintenance-report-pro' ), 'value' => $content['comments'] );
 }
 
-// Security chart data.
+$severity_colors = array(
+	'critical' => '#dc2626',
+	'high'     => '#ea580c',
+	'medium'   => '#d97706',
+	'low'      => '#65a30d',
+	'info'     => '#2563eb',
+);
+
+// Each security bar takes the color of the most severe entry of its type.
+$severity_rank = array_flip( array_keys( MRP_Logger::severities() ) );
+$type_severity = array();
+foreach ( $logs as $log ) {
+	$type = $log['log_type'];
+	if ( isset( $severity_rank[ $log['severity'] ] ) && ( ! isset( $type_severity[ $type ] ) || $severity_rank[ $log['severity'] ] > $severity_rank[ $type_severity[ $type ] ] ) ) {
+		$type_severity[ $type ] = $log['severity'];
+	}
+}
+$type_color = function ( $type ) use ( $type_severity, $severity_colors ) {
+	return $severity_colors[ isset( $type_severity[ $type ] ) ? $type_severity[ $type ] : 'info' ];
+};
+
+// Security chart data. Failed logins are only counted, not logged, so they have no severity of their own.
 $security_chart = array(
-	array( 'label' => __( 'Failed logins', 'maintenance-report-pro' ), 'value' => $security['failed_logins'] ),
-	array( 'label' => __( 'Brute-force blocked', 'maintenance-report-pro' ), 'value' => $security['bruteforce'] ),
-	array( 'label' => __( 'Security fixes', 'maintenance-report-pro' ), 'value' => $security['security_fix'] ),
-	array( 'label' => __( 'Malware removed', 'maintenance-report-pro' ), 'value' => $security['malware'] ),
-	array( 'label' => __( 'Backups', 'maintenance-report-pro' ), 'value' => $security['backup'] ),
+	array( 'label' => __( 'Failed logins', 'maintenance-report-pro' ), 'value' => $security['failed_logins'], 'color' => $severity_colors['info'] ),
+	array( 'label' => __( 'Brute-force attempts', 'maintenance-report-pro' ), 'value' => $security['bruteforce'], 'color' => $type_color( 'bruteforce' ) ),
+	array( 'label' => __( 'Security fixes', 'maintenance-report-pro' ), 'value' => $security['security_fix'], 'color' => $type_color( 'security_fix' ) ),
+	array( 'label' => __( 'Malware removed', 'maintenance-report-pro' ), 'value' => $security['malware'], 'color' => $type_color( 'malware' ) ),
+	array( 'label' => __( 'Backups', 'maintenance-report-pro' ), 'value' => $security['backup'], 'color' => $type_color( 'backup' ) ),
 );
 
 $log_types = MRP_Logger::types();
+
+// Automatic brute-force entries are summed up in one line: there can be hundreds,
+// and attacker IPs and usernames don't belong in a client email.
+$bruteforce_ips = array();
+foreach ( $logs as $i => $log ) {
+	if ( 'auto' === $log['source'] && 'bruteforce' === $log['log_type'] ) {
+		$meta             = json_decode( (string) $log['meta'], true );
+		$bruteforce_ips[] = isset( $meta['ip'] ) ? $meta['ip'] : '';
+		unset( $logs[ $i ] );
+	}
+}
+
+$figures = array(
+	array( number_format_i18n( $plugins['history_count'] ), __( 'Plugins updated', 'maintenance-report-pro' ) ),
+	array( number_format_i18n( $themes['history_count'] ), __( 'Themes updated', 'maintenance-report-pro' ) ),
+);
+$figures[] = array( $uptime['percent'] . '%', __( 'Uptime', 'maintenance-report-pro' ) );
+$figures[] = array( number_format_i18n( $security['failed_logins'] ), __( 'Failed logins', 'maintenance-report-pro' ) );
+
+// The three update groups share one layout: title, summary, rows, pending.
+$update_groups = array(
+	array(
+		'title'   => __( 'WordPress core', 'maintenance-report-pro' ),
+		/* translators: %s: version */
+		'meta'    => sprintf( __( 'Running %s', 'maintenance-report-pro' ), $core['current'] ),
+		'history' => $core['history'],
+		'empty'   => $core['update_available'] ? __( 'No core update this month.', 'maintenance-report-pro' ) : __( 'No core update this month. Up to date.', 'maintenance-report-pro' ),
+		'pending' => $core['update_available'] ? array( 'WordPress (' . $core['current'] . ' → ' . $core['latest'] . ')' ) : array(),
+	),
+	array(
+		'title'   => __( 'Plugins', 'maintenance-report-pro' ),
+		/* translators: 1: updated, 2: active, 3: installed */
+		'meta'    => sprintf( __( '%1$d updated, %2$d active of %3$d installed', 'maintenance-report-pro' ), $plugins['history_count'], $plugins['active'], $plugins['total'] ),
+		'history' => $plugins['history'],
+		'empty'   => __( 'No plugins were updated this month.', 'maintenance-report-pro' ),
+		'pending' => $plugins['pending_updates'],
+	),
+	array(
+		'title'   => __( 'Themes', 'maintenance-report-pro' ),
+		/* translators: 1: updated, 2: theme name */
+		'meta'    => sprintf( __( '%1$d updated, active theme: %2$s', 'maintenance-report-pro' ), $themes['history_count'], $themes['active'] ),
+		'history' => $themes['history'],
+		'empty'   => __( 'No themes were updated this month.', 'maintenance-report-pro' ),
+		'pending' => $themes['pending_updates'],
+	),
+);
+
+$on_brand = MRP_Charts::takes_white_text( $primary ) ? '#ffffff' : MRP_Charts::INK;
+$ink      = MRP_Charts::INK;
+$muted    = MRP_Charts::MUTED;
+$font     = MRP_Charts::FONT;
+$table    = 'role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"';
+$text     = $font . 'font-size:14px;line-height:1.5;color:' . $ink . ';';
+$quiet    = $font . 'font-size:13px;line-height:1.5;color:' . $muted . ';';
+$line     = 'border-top:1px solid #e5e9ee;';
+$h2       = $font . 'margin:0 0 14px;font-size:19px;line-height:1.3;font-weight:600;color:' . $ink . ';';
+$section  = 'padding:36px 40px 0;';
 ?>
 <!DOCTYPE html>
 <html lang="<?php echo esc_attr( get_bloginfo( 'language' ) ); ?>">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title><?php echo esc_html( sprintf( 'Maintenance Report — %s', $period['label'] ) ); ?></title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title><?php echo esc_html( sprintf( '%s: %s', __( 'Maintenance Report', 'maintenance-report-pro' ), $period['label'] ) ); ?></title>
+<style>
+* { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+@media (max-width: 620px) {
+	.px { padding-left: 20px !important; padding-right: 20px !important; }
+	.st, .st > tbody, .st > tbody > tr, .st > tbody > tr > td { display: block !important; width: auto !important; }
+	.st > tbody > tr > td { padding-left: 0 !important; padding-right: 0 !important; text-align: left !important; }
+	.st > tbody > tr > td + td { padding-top: 18px !important; }
+	.cols > tbody > tr > td + td { padding-top: 32px !important; }
+	.by { padding-top: 0 !important; }
+	.figs, .figs > tbody, .figs > tbody > tr { display: block !important; width: auto !important; overflow: hidden; }
+	.figs > tbody > tr > td { display: block !important; float: left; width: 50% !important; box-sizing: border-box; }
+	.figs > tbody > tr > td:nth-child(odd) { border-left: 0 !important; }
+	.figs > tbody > tr > td:nth-child(n+3) { border-top: 1px solid #d5dbe3; }
+	.figs > tbody > tr > td:last-child:nth-child(odd) { width: 100% !important; }
+	.log, .log > tbody, .log > tbody > tr { display: block !important; }
+	.log > tbody > tr { border-top: 1px solid #e5e9ee; padding: 12px 0; }
+	.log > tbody > tr.head { display: none !important; }
+	.log > tbody > tr > td { display: block !important; width: auto !important; border: 0 !important; padding: 0 !important; }
+	.log > tbody > tr > td.meta { display: inline-block !important; padding: 0 12px 4px 0 !important; }
+}
+@media print {
+	body, .page { background: #ffffff !important; }
+	body { zoom: .86; }
+	.outer { padding: 0 !important; }
+	.sheet { max-width: none !important; }
+	.px { padding-left: 14mm !important; padding-right: 14mm !important; }
+	.sec { padding-top: 24px !important; }
+	.log td { padding-top: 7px !important; padding-bottom: 7px !important; }
+	tr tr tr { break-inside: avoid; }
+	h2, h3 { break-after: avoid; }
+}
+/* The sheet runs edge to edge; its own padding makes the side margins. */
+@page { margin: 12mm 0; }
+@page :first { margin-top: 0; }
+</style>
 </head>
-<body style="margin:0;padding:0;background:#f1f5f9;font-family:Arial, Helvetica, sans-serif;color:#1f2937;-webkit-font-smoothing:antialiased;">
-<center style="width:100%;background:#f1f5f9;padding:24px 0;">
-<table role="presentation" cellpadding="0" cellspacing="0" width="680" style="width:680px;max-width:680px;background:#ffffff;border-radius:16px;overflow:hidden;box-shadow:0 4px 24px rgba(15,23,42,.08);">
+<body style="margin:0;padding:0;background:#eef1f4;">
+<table <?php echo $table; ?> class="page" bgcolor="#eef1f4"><tr><td align="center" class="outer" style="padding:28px 12px;">
+<table role="presentation" class="sheet" width="720" cellpadding="0" cellspacing="0" border="0" bgcolor="#ffffff" style="width:100%;max-width:720px;background:#ffffff;text-align:left;">
 
-	<!-- ===== HEADER / BRANDING ===== -->
+	<!-- Header -->
 	<tr>
-		<td style="background:linear-gradient(135deg,<?php echo esc_attr( $primary ); ?>,<?php echo esc_attr( $accent ); ?>);padding:32px 36px;">
-			<table role="presentation" width="100%" cellpadding="0" cellspacing="0">
+		<td class="px" bgcolor="<?php echo esc_attr( $primary ); ?>" style="background:<?php echo esc_attr( $primary ); ?>;padding:34px 40px;">
+			<table <?php echo $table; ?> class="st">
 				<tr>
-					<td valign="middle">
+					<td valign="bottom" style="<?php echo esc_attr( $font ); ?>color:<?php echo esc_attr( $on_brand ); ?>;">
 						<?php if ( ! empty( $s['logo_url'] ) ) : ?>
-							<img src="<?php echo esc_url( $s['logo_url'] ); ?>" alt="<?php echo esc_attr( $s['company_name'] ); ?>" style="max-height:48px;max-width:200px;display:block;margin-bottom:10px;">
+							<img src="<?php echo esc_url( $s['logo_url'] ); ?>" alt="<?php echo esc_attr( $s['company_name'] ); ?>" height="44" style="display:block;height:44px;width:auto;max-width:200px;border:0;margin-bottom:18px;">
 						<?php endif; ?>
-						<div style="color:#ffffff;font-size:13px;letter-spacing:.16em;text-transform:uppercase;opacity:.9;">Website Maintenance Report</div>
-						<div style="color:#ffffff;font-size:28px;font-weight:800;margin-top:4px;"><?php echo esc_html( $period['label'] ); ?></div>
+						<div style="font-size:16px;line-height:1.5;"><?php esc_html_e( 'Website maintenance report', 'maintenance-report-pro' ); ?></div>
+						<h1 style="margin:2px 0 0;white-space:nowrap;font-size:34px;line-height:1.15;font-weight:700;color:<?php echo esc_attr( $on_brand ); ?>;"><?php echo esc_html( $period['label'] ); ?></h1>
 					</td>
-					<td valign="middle" align="right" style="color:#ffffff;font-size:13px;line-height:1.6;">
-						<strong style="font-size:15px;"><?php echo esc_html( $s['company_name'] ); ?></strong><br>
+					<td valign="bottom" align="right" style="<?php echo esc_attr( $font ); ?>color:<?php echo esc_attr( $on_brand ); ?>;">
+						<?php // Same line heights as the left side, so both lines sit level with the title and month. ?>
 						<?php if ( ! empty( $s['client_name'] ) ) : ?>
-							Prepared for: <?php echo esc_html( $s['client_name'] ); ?><br>
+							<div style="font-size:16px;line-height:1.5;font-weight:600;"><?php echo esc_html( $s['company_name'] ); ?></div>
+							<div class="by" style="margin-top:2px;padding-top:14px;font-size:14px;line-height:25px;"><?php
+								/* translators: %s: client name */
+								echo esc_html( sprintf( __( 'Prepared for %s', 'maintenance-report-pro' ), $s['client_name'] ) );
+							?></div>
+						<?php else : ?>
+							<div style="font-size:16px;line-height:25px;font-weight:600;"><?php echo esc_html( $s['company_name'] ); ?></div>
 						<?php endif; ?>
-						<span style="opacity:.85;"><?php echo esc_html( $data['site']['name'] ); ?></span>
 					</td>
 				</tr>
 			</table>
 		</td>
 	</tr>
 
-	<!-- ===== OVERVIEW: HEALTH SCORE ===== -->
+	<!-- Site health -->
 	<tr>
-		<td style="padding:28px 36px 8px;">
-			<table role="presentation" width="100%" cellpadding="0" cellspacing="0">
+		<td class="px" style="padding:32px 40px 0;">
+			<table <?php echo $table; ?>>
 				<tr>
-					<td width="160" valign="middle" align="center">
-						<?php echo MRP_Charts::donut_email( $health['score'], $health_color, __( 'Health', 'maintenance-report-pro' ) ); // phpcs:ignore ?>
-					</td>
-					<td valign="middle" style="padding-left:20px;">
-						<div style="font-size:13px;color:#6b7280;text-transform:uppercase;letter-spacing:.05em;">Overall Site Health</div>
-						<div style="font-size:24px;font-weight:800;color:<?php echo esc_attr( $health_color ); ?>;margin:4px 0;"><?php echo esc_html( $health['grade'] ); ?></div>
-						<div style="font-size:13px;color:#4b5563;line-height:1.6;">
-							<?php
+					<td width="138" valign="middle"><?php echo MRP_Charts::ring( $health['score'], $health_color, __( 'out of 100', 'maintenance-report-pro' ) ); // phpcs:ignore ?></td>
+					<td valign="middle" style="<?php echo esc_attr( $text ); ?>">
+						<div style="color:<?php echo esc_attr( $muted ); ?>;"><?php esc_html_e( 'Overall site health', 'maintenance-report-pro' ); ?></div>
+						<div style="font-size:26px;line-height:1.3;font-weight:700;"><?php echo esc_html( $health['grade'] ); ?></div>
+						<div style="font-size:15px;margin-top:2px;"><?php
 							if ( empty( $health['reasons'] ) ) {
-								echo '✓ Everything is up to date and running smoothly.';
+								esc_html_e( 'Everything is up to date and running smoothly.', 'maintenance-report-pro' );
 							} else {
-								echo 'Action items: ' . esc_html( implode( ' · ', $health['reasons'] ) );
+								/* translators: %s: list of action items */
+								echo esc_html( sprintf( __( 'Action items: %s', 'maintenance-report-pro' ), implode( ', ', $health['reasons'] ) ) );
 							}
-							?>
-						</div>
+						?></div>
+						<div style="<?php echo esc_attr( $quiet ); ?>margin-top:2px;"><?php
+							/* translators: %s: date */
+							echo esc_html( sprintf( __( 'Status as of %s', 'maintenance-report-pro' ), date_i18n( 'F j, Y', strtotime( $data['status_as_of'] ) ) ) );
+						?></div>
 					</td>
 				</tr>
 			</table>
 		</td>
 	</tr>
 
-	<!-- ===== KPI GRID ===== -->
+	<!-- Key figures -->
 	<tr>
-		<td style="padding:12px 28px;">
-			<table role="presentation" width="100%" cellpadding="0" cellspacing="0">
-				<tr>
+		<td class="px" style="padding:28px 40px 0;">
+			<table <?php echo $table; ?> class="figs" bgcolor="#f4f6f9" style="background:#f4f6f9;border-radius:10px;"><tr>
+				<?php foreach ( $figures as $i => $figure ) : ?>
+					<td valign="top" width="<?php echo (int) ( 100 / count( $figures ) ); ?>%" style="<?php echo esc_attr( $quiet ); ?>padding:18px 20px 16px;<?php echo $i ? 'border-left:1px solid #d5dbe3;' : ''; ?>">
+						<?php echo esc_html( $figure[1] ); ?>
+						<div style="margin-top:4px;font-size:30px;line-height:1.2;font-weight:700;color:<?php echo esc_attr( $ink ); ?>;"><?php echo esc_html( $figure[0] ); ?></div>
+					</td>
+				<?php endforeach; ?>
+			</tr></table>
+		</td>
+	</tr>
+
+	<!-- Updates -->
+	<tr>
+		<td class="px sec" style="<?php echo esc_attr( $section ); ?>">
+			<h2 style="<?php echo esc_attr( $h2 ); ?>"><?php esc_html_e( 'Updates performed this month', 'maintenance-report-pro' ); ?></h2>
+			<?php foreach ( $update_groups as $i => $group ) : ?>
+				<table <?php echo $table; ?> style="<?php echo $i ? 'margin-top:20px;' : ''; ?>">
+					<tr>
+						<td colspan="3" style="<?php echo esc_attr( $text ); ?>padding-bottom:8px;"><strong style="font-size:15px;font-weight:600;"><?php echo esc_html( $group['title'] ); ?></strong> &nbsp;<span style="font-size:13px;color:<?php echo esc_attr( $muted ); ?>;"><?php echo esc_html( $group['meta'] ); ?></span></td>
+					</tr>
+					<?php foreach ( $group['history'] as $h ) : ?>
+						<tr>
+							<td style="<?php echo esc_attr( $text . $line ); ?>padding:9px 12px 9px 0;"><?php echo esc_html( $h['item_name'] ); ?></td>
+							<td width="34%" style="<?php echo esc_attr( $text . $line ); ?>padding:9px 12px 9px 0;"><span style="color:<?php echo esc_attr( $muted ); ?>;"><?php echo in_array( $h['version_from'], array( '', '—' ), true ) ? '' : esc_html( $h['version_from'] ) . ' '; ?>&rarr;</span> <strong style="font-weight:600;"><?php echo esc_html( $h['version_to'] ); ?></strong></td>
+							<td width="60" align="right" style="<?php echo esc_attr( $quiet . $line ); ?>padding:9px 0;white-space:nowrap;"><?php echo esc_html( date_i18n( 'M j', strtotime( $h['updated_at'] ) ) ); ?></td>
+						</tr>
+					<?php endforeach; ?>
+					<?php if ( ! $group['history'] ) : ?>
+						<tr><td colspan="3" style="<?php echo esc_attr( $text . $line ); ?>padding:9px 0;color:<?php echo esc_attr( $muted ); ?>;"><?php echo esc_html( $group['empty'] ); ?></td></tr>
+					<?php endif; ?>
 					<?php
-					echo MRP_Charts::kpi_card( $plugins['history_count'], __( 'Plugins updated', 'maintenance-report-pro' ), $primary, MRP_Charts::icon( 'plugin', $primary ) ); // phpcs:ignore
-					echo MRP_Charts::kpi_card( $themes['history_count'], __( 'Themes updated', 'maintenance-report-pro' ), $primary, MRP_Charts::icon( 'theme', $primary ) ); // phpcs:ignore
-					echo MRP_Charts::kpi_card( $content['total'], __( 'Posts/Pages added', 'maintenance-report-pro' ), $accent, MRP_Charts::icon( 'doc', $accent ) ); // phpcs:ignore
-					echo MRP_Charts::kpi_card( $uptime['percent'] . '%', __( 'Uptime', 'maintenance-report-pro' ), '#0ea5e9', MRP_Charts::icon( 'pulse', '#0ea5e9' ) ); // phpcs:ignore
-					echo MRP_Charts::kpi_card( $security['failed_logins'], __( 'Failed logins', 'maintenance-report-pro' ), '#ef4444', MRP_Charts::icon( 'lock', '#ef4444' ) ); // phpcs:ignore
-					?>
-				</tr>
-			</table>
-		</td>
-	</tr>
-
-	<!-- ===== SECTION: UPDATES PERFORMED ===== -->
-	<tr>
-		<td style="padding:20px 36px 4px;">
-			<h2 style="font-size:17px;color:#111827;margin:0 0 12px;border-left:4px solid <?php echo esc_attr( $primary ); ?>;padding-left:10px;">Updates Performed This Month</h2>
-
-			<!-- WordPress core update history -->
-			<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f8fafc;border:1px solid #e5e7eb;border-radius:10px;margin-bottom:10px;">
-				<tr>
-					<td style="padding:14px 16px;">
-						<strong style="color:#111827;">WordPress Core</strong>
-						<span style="font-size:13px;color:#6b7280;">&nbsp;— currently running v<?php echo esc_html( $core['current'] ); ?></span>
-						<?php if ( ! empty( $core['history'] ) ) : ?>
-							<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-top:10px;border-top:1px solid #e5e7eb;">
-								<?php foreach ( $core['history'] as $h ) : ?>
-									<tr>
-										<td style="padding:8px 0;font-size:13px;color:#374151;border-bottom:1px solid #eef2f7;">WordPress <span style="color:#9ca3af;font-size:11px;">(<?php echo esc_html( date_i18n( 'M j', strtotime( $h['updated_at'] ) ) ); ?>)</span></td>
-										<td align="right" style="padding:8px 0;font-size:12px;color:#166534;border-bottom:1px solid #eef2f7;"><?php echo esc_html( $h['version_from'] ); ?> → <strong><?php echo esc_html( $h['version_to'] ); ?></strong></td>
-									</tr>
-								<?php endforeach; ?>
-							</table>
-						<?php elseif ( $core['update_available'] ) : ?>
-							<div style="margin-top:6px;"><span style="background:#fef3c7;color:#92400e;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:700;">Update available: v<?php echo esc_html( $core['latest'] ); ?></span></div>
-						<?php else : ?>
-							<div style="margin-top:6px;"><span style="background:#eef2ff;color:#3730a3;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:700;">No core update this month · up to date</span></div>
-						<?php endif; ?>
-					</td>
-				</tr>
-			</table>
-
-			<!-- Plugin update history -->
-			<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f8fafc;border:1px solid #e5e7eb;border-radius:10px;margin-bottom:10px;">
-				<tr>
-					<td style="padding:14px 16px;">
-						<strong style="color:#111827;">Plugins Updated</strong>
-						<span style="font-size:13px;color:#6b7280;">&nbsp;— <?php echo (int) $plugins['history_count']; ?> updated this month · <?php echo (int) $plugins['active']; ?> active of <?php echo (int) $plugins['total']; ?> installed</span>
-						<?php if ( ! empty( $plugins['history'] ) ) : ?>
-							<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-top:10px;border-top:1px solid #e5e7eb;">
-								<?php foreach ( $plugins['history'] as $p ) : ?>
-									<tr>
-										<td style="padding:8px 0;font-size:13px;color:#374151;border-bottom:1px solid #eef2f7;"><?php echo esc_html( $p['item_name'] ); ?> <span style="color:#9ca3af;font-size:11px;">(<?php echo esc_html( date_i18n( 'M j', strtotime( $p['updated_at'] ) ) ); ?>)</span></td>
-										<td align="right" style="padding:8px 0;font-size:12px;color:#166534;border-bottom:1px solid #eef2f7;"><?php echo esc_html( $p['version_from'] ); ?> → <strong><?php echo esc_html( $p['version_to'] ); ?></strong></td>
-									</tr>
-								<?php endforeach; ?>
-							</table>
-						<?php else : ?>
-							<div style="margin-top:6px;"><span style="background:#eef2ff;color:#3730a3;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:700;">No plugins were updated this month</span></div>
-						<?php endif; ?>
-						<?php if ( ! empty( $plugins['pending_updates'] ) ) : ?>
-							<div style="margin-top:10px;font-size:12px;color:#92400e;">⚠ <?php echo (int) $plugins['pending_count']; ?> plugin update(s) still pending:
-								<?php
-								$names = array();
-								foreach ( $plugins['pending_updates'] as $pp ) {
-									$names[] = $pp['name'] . ' (' . $pp['current'] . '→' . $pp['new_version'] . ')';
-								}
-								echo esc_html( implode( ', ', $names ) );
-								?>
-							</div>
-						<?php endif; ?>
-					</td>
-				</tr>
-			</table>
-
-			<!-- Theme update history -->
-			<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f8fafc;border:1px solid #e5e7eb;border-radius:10px;">
-				<tr>
-					<td style="padding:14px 16px;">
-						<strong style="color:#111827;">Themes Updated</strong>
-						<span style="font-size:13px;color:#6b7280;">&nbsp;— <?php echo (int) $themes['history_count']; ?> updated this month · Active: <?php echo esc_html( $themes['active'] ); ?></span>
-						<?php if ( ! empty( $themes['history'] ) ) : ?>
-							<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-top:10px;border-top:1px solid #e5e7eb;">
-								<?php foreach ( $themes['history'] as $t ) : ?>
-									<tr>
-										<td style="padding:8px 0;font-size:13px;color:#374151;border-bottom:1px solid #eef2f7;"><?php echo esc_html( $t['item_name'] ); ?> <span style="color:#9ca3af;font-size:11px;">(<?php echo esc_html( date_i18n( 'M j', strtotime( $t['updated_at'] ) ) ); ?>)</span></td>
-										<td align="right" style="padding:8px 0;font-size:12px;color:#166534;border-bottom:1px solid #eef2f7;"><?php echo esc_html( $t['version_from'] ); ?> → <strong><?php echo esc_html( $t['version_to'] ); ?></strong></td>
-									</tr>
-								<?php endforeach; ?>
-							</table>
-						<?php else : ?>
-							<div style="margin-top:6px;"><span style="background:#eef2ff;color:#3730a3;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:700;">No themes were updated this month</span></div>
-						<?php endif; ?>
-						<?php if ( ! empty( $themes['pending_updates'] ) ) : ?>
-							<div style="margin-top:10px;font-size:12px;color:#92400e;">⚠ <?php echo (int) $themes['pending_count']; ?> theme update(s) still pending.</div>
-						<?php endif; ?>
-					</td>
-				</tr>
-			</table>
-		</td>
-	</tr>
-
-	<!-- ===== SECTION: UPTIME ===== -->
-	<tr>
-		<td style="padding:24px 36px 4px;">
-			<h2 style="font-size:17px;color:#111827;margin:0 0 12px;border-left:4px solid #0ea5e9;padding-left:10px;">Website Uptime</h2>
-			<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f8fafc;border:1px solid #e5e7eb;border-radius:10px;">
-				<tr>
-					<td width="150" align="center" valign="middle" style="padding:18px;">
-						<?php
-						$up_color = $uptime['percent'] >= 99.5 ? '#10b981' : ( $uptime['percent'] >= 98 ? '#f59e0b' : '#ef4444' );
-						echo MRP_Charts::donut_email( $uptime['percent'] . '%', $up_color, __( 'Uptime', 'maintenance-report-pro' ) ); // phpcs:ignore
+					if ( $group['pending'] ) :
+						$names = array();
+						foreach ( $group['pending'] as $item ) {
+							$names[] = is_array( $item ) ? $item['name'] . ' (' . $item['current'] . ' → ' . $item['new_version'] . ')' : $item;
+						}
 						?>
+						<tr><td colspan="3" bgcolor="#fdf3e1" style="<?php echo esc_attr( $text ); ?>background:#fdf3e1;border-radius:6px;padding:9px 12px;color:#6f4000;"><strong style="font-weight:600;"><?php
+							/* translators: %d: number of updates */
+							echo esc_html( sprintf( _n( '%d update still pending:', '%d updates still pending:', count( $names ), 'maintenance-report-pro' ), count( $names ) ) );
+						?></strong> <?php echo esc_html( implode( ', ', $names ) ); ?></td></tr>
+					<?php endif; ?>
+				</table>
+			<?php endforeach; ?>
+		</td>
+	</tr>
+
+	<!-- Uptime -->
+	<tr>
+		<td class="px sec" style="<?php echo esc_attr( $section ); ?>">
+			<h2 style="<?php echo esc_attr( $h2 ); ?>"><?php esc_html_e( 'Website uptime', 'maintenance-report-pro' ); ?></h2>
+			<table <?php echo $table; ?> bgcolor="#f4f6f9" style="background:#f4f6f9;border-radius:10px;"><tr><td style="padding:20px 22px;">
+				<table <?php echo $table; ?> class="st"><tr>
+					<td width="170" valign="top" style="<?php echo esc_attr( $text ); ?>">
+						<div style="font-size:32px;line-height:1.2;font-weight:700;color:<?php echo $uptime['percent'] >= 99.5 ? '#157347' : ( $uptime['percent'] >= 98 ? '#8a5200' : '#b42318' ); ?>;"><?php echo esc_html( $uptime['percent'] ); ?>%</div>
+						<?php esc_html_e( 'uptime', 'maintenance-report-pro' ); ?>
 					</td>
-					<td valign="middle" style="padding:18px;">
-						<div style="font-size:22px;font-weight:800;color:<?php echo esc_attr( $up_color ); ?>;"><?php echo esc_html( $uptime['percent'] ); ?>% uptime</div>
-						<div style="font-size:13px;color:#4b5563;line-height:1.8;margin-top:6px;">
-							Downtime: <strong><?php echo esc_html( MRP_Uptime_Monitor::humanize( $uptime['downtime_minutes'] ) ); ?></strong> across <strong><?php echo (int) $uptime['incidents']; ?></strong> incident(s).<br>
-							<?php if ( empty( $uptime['monitoring'] ) ) : ?>
-								<span style="color:#9ca3af;">Monitoring will begin once the heartbeat runs.</span>
-							<?php else : ?>
-								<span style="color:#16a34a;">✓ Heartbeat monitoring active.</span>
-							<?php endif; ?>
-						</div>
-						<?php if ( ! empty( $uptime_events ) ) : ?>
-							<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-top:10px;">
+					<td valign="top" style="<?php echo esc_attr( $text ); ?>">
+						<?php
+						/* translators: 1: duration, 2: number of incidents */
+						echo esc_html( ! $uptime['incidents'] ? __( 'No downtime was recorded this month.', 'maintenance-report-pro' ) : sprintf( _n( 'Downtime: %1$s across %2$d incident.', 'Downtime: %1$s across %2$d incidents.', $uptime['incidents'], 'maintenance-report-pro' ), MRP_Uptime_Monitor::humanize( $uptime['downtime_minutes'] ), $uptime['incidents'] ) );
+						?>
+						<br><span style="color:<?php echo esc_attr( $muted ); ?>;"><?php echo empty( $uptime['monitoring'] ) ? esc_html__( 'Based on downtime recorded in the maintenance log.', 'maintenance-report-pro' ) : esc_html__( 'Heartbeat monitoring active.', 'maintenance-report-pro' ); ?></span>
+						<?php if ( $uptime_events ) : ?>
+							<table <?php echo $table; ?> style="margin-top:12px;">
 								<?php foreach ( array_slice( $uptime_events, 0, 5 ) as $ev ) : ?>
 									<tr>
-										<td style="padding:5px 0;font-size:12px;color:#6b7280;border-top:1px solid #eef2f7;white-space:nowrap;"><?php echo esc_html( date_i18n( 'M j, g:ia', strtotime( $ev['logged_at'] ) ) ); ?></td>
-										<td style="padding:5px 0 5px 10px;font-size:12px;color:#374151;border-top:1px solid #eef2f7;"><?php echo esc_html( $ev['note'] ); ?> <?php echo $ev['minutes'] ? '<strong>(' . esc_html( MRP_Uptime_Monitor::humanize( $ev['minutes'] ) ) . ')</strong>' : ''; ?></td>
+										<td valign="top" width="112" style="<?php echo esc_attr( $quiet ); ?>padding:8px 12px 8px 0;border-top:1px solid #dce1e8;white-space:nowrap;"><?php echo esc_html( date_i18n( 'M j, g:ia', strtotime( $ev['logged_at'] ) ) ); ?></td>
+										<td valign="top" style="<?php echo esc_attr( $text ); ?>padding:8px 0;border-top:1px solid #dce1e8;"><?php echo esc_html( $ev['note'] ); ?><?php echo $ev['minutes'] ? ' <strong style="font-weight:600;">(' . esc_html( MRP_Uptime_Monitor::humanize( $ev['minutes'] ) ) . ')</strong>' : ''; ?></td>
 									</tr>
 								<?php endforeach; ?>
 							</table>
 						<?php endif; ?>
 					</td>
-				</tr>
-			</table>
+				</tr></table>
+			</td></tr></table>
 		</td>
 	</tr>
 
-	<!-- ===== SECTION: CONTENT ===== -->
+	<!-- Content (left out when there was none) and security -->
 	<tr>
-		<td style="padding:24px 36px 4px;">
-			<h2 style="font-size:17px;color:#111827;margin:0 0 12px;border-left:4px solid <?php echo esc_attr( $accent ); ?>;padding-left:10px;">Content Activity</h2>
-			<div style="background:#f8fafc;border:1px solid #e5e7eb;border-radius:10px;padding:16px;">
-				<?php echo MRP_Charts::bar( $content_chart, $accent ); // phpcs:ignore ?>
-			</div>
+		<td class="px sec" style="<?php echo esc_attr( $section ); ?>">
+			<table <?php echo $table; ?> class="st cols"><tr>
+				<?php if ( $content_chart ) : ?>
+				<td valign="top" width="50%" style="padding-right:22px;">
+					<h2 style="<?php echo esc_attr( $h2 ); ?>"><?php esc_html_e( 'Content activity', 'maintenance-report-pro' ); ?></h2>
+					<?php echo MRP_Charts::bar( $content_chart, $primary ); // phpcs:ignore ?>
+				</td>
+				<?php endif; ?>
+				<td valign="top" width="<?php echo $content_chart ? '50%' : '100%'; ?>"<?php echo $content_chart ? ' style="padding-left:22px;"' : ''; ?>>
+					<h2 style="<?php echo esc_attr( $h2 ); ?>"><?php esc_html_e( 'Security', 'maintenance-report-pro' ); ?></h2>
+					<?php echo MRP_Charts::bar( $security_chart, $primary ); // phpcs:ignore ?>
+				</td>
+			</tr></table>
 		</td>
 	</tr>
 
-	<!-- ===== SECTION: SECURITY ===== -->
+	<!-- Maintenance log -->
 	<tr>
-		<td style="padding:24px 36px 4px;">
-			<h2 style="font-size:17px;color:#111827;margin:0 0 12px;border-left:4px solid #ef4444;padding-left:10px;">Security &amp; Protection</h2>
-			<div style="background:#f8fafc;border:1px solid #e5e7eb;border-radius:10px;padding:16px;">
-				<?php echo MRP_Charts::bar( $security_chart, '#ef4444' ); // phpcs:ignore ?>
-			</div>
-		</td>
-	</tr>
-
-	<!-- ===== SECTION: MAINTENANCE LOG ===== -->
-	<tr>
-		<td style="padding:24px 36px 4px;">
-			<h2 style="font-size:17px;color:#111827;margin:0 0 12px;border-left:4px solid <?php echo esc_attr( $primary ); ?>;padding-left:10px;">Maintenance Log</h2>
-			<?php if ( empty( $logs ) ) : ?>
-				<p style="color:#9ca3af;font-style:italic;">No specific maintenance events were logged this month.</p>
-			<?php else : ?>
-				<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border:1px solid #e5e7eb;border-radius:10px;overflow:hidden;">
-					<tr style="background:#f1f5f9;">
-						<th align="left" style="padding:10px 12px;font-size:11px;color:#6b7280;text-transform:uppercase;letter-spacing:.05em;">Date</th>
-						<th align="left" style="padding:10px 12px;font-size:11px;color:#6b7280;text-transform:uppercase;letter-spacing:.05em;">Type</th>
-						<th align="left" style="padding:10px 12px;font-size:11px;color:#6b7280;text-transform:uppercase;letter-spacing:.05em;">Details</th>
+		<td class="px sec" style="padding:24px 40px 0;">
+			<h2 style="<?php echo esc_attr( $h2 ); ?>"><?php esc_html_e( 'Maintenance log', 'maintenance-report-pro' ); ?></h2>
+			<?php if ( ! $logs && ! $bruteforce_ips ) : ?>
+				<div style="<?php echo esc_attr( $text ); ?>color:<?php echo esc_attr( $muted ); ?>;"><?php esc_html_e( 'No specific maintenance events were logged this month.', 'maintenance-report-pro' ); ?></div>
+			<?php endif; ?>
+			<?php if ( $logs ) : ?>
+				<table width="100%" cellpadding="0" cellspacing="0" border="0" class="log">
+					<tr class="head">
+						<th align="left" width="62" style="<?php echo esc_attr( $quiet ); ?>padding:0 12px 8px 0;font-weight:400;"><?php esc_html_e( 'Date', 'maintenance-report-pro' ); ?></th>
+						<th align="left" width="200" style="<?php echo esc_attr( $quiet ); ?>padding:0 12px 8px 0;font-weight:400;"><?php esc_html_e( 'Type', 'maintenance-report-pro' ); ?></th>
+						<th align="left" style="<?php echo esc_attr( $quiet ); ?>padding:0 0 8px;font-weight:400;"><?php esc_html_e( 'Details', 'maintenance-report-pro' ); ?></th>
 					</tr>
-					<?php foreach ( $logs as $log ) :
-						$sev_color = array(
-							'critical' => '#dc2626',
-							'high'     => '#ea580c',
-							'medium'   => '#d97706',
-							'low'      => '#65a30d',
-							'info'     => '#2563eb',
-						);
-						$dot = isset( $sev_color[ $log['severity'] ] ) ? $sev_color[ $log['severity'] ] : '#6b7280';
-						?>
+					<?php foreach ( $logs as $log ) : ?>
 						<tr>
-							<td style="padding:10px 12px;font-size:12px;color:#6b7280;border-top:1px solid #eef2f7;white-space:nowrap;"><?php echo esc_html( date_i18n( 'M j', strtotime( $log['logged_at'] ) ) ); ?></td>
-							<td style="padding:10px 12px;font-size:12px;border-top:1px solid #eef2f7;white-space:nowrap;">
-								<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:<?php echo esc_attr( $dot ); ?>;margin-right:6px;"></span>
-								<?php echo esc_html( isset( $log_types[ $log['log_type'] ] ) ? $log_types[ $log['log_type'] ] : $log['log_type'] ); ?>
-							</td>
-							<td style="padding:10px 12px;font-size:13px;color:#374151;border-top:1px solid #eef2f7;">
-								<strong><?php echo esc_html( $log['title'] ); ?></strong>
-								<?php if ( ! empty( $log['description'] ) ) : ?>
-									<br><span style="color:#6b7280;font-size:12px;"><?php echo esc_html( $log['description'] ); ?></span>
-								<?php endif; ?>
+							<td class="meta" valign="top" style="<?php echo esc_attr( $quiet . $line ); ?>padding:11px 12px 11px 0;white-space:nowrap;"><?php echo esc_html( date_i18n( 'M j', strtotime( $log['logged_at'] ) ) ); ?></td>
+							<td class="meta" valign="top" style="<?php echo esc_attr( $quiet . $line ); ?>padding:11px 12px 11px 0;"><span style="display:inline-block;width:8px;height:8px;border-radius:4px;background:<?php echo esc_attr( isset( $severity_colors[ $log['severity'] ] ) ? $severity_colors[ $log['severity'] ] : $muted ); ?>;margin-right:7px;"></span><?php echo esc_html( isset( $log_types[ $log['log_type'] ] ) ? $log_types[ $log['log_type'] ] : $log['log_type'] ); ?></td>
+							<td valign="top" style="<?php echo esc_attr( $text . $line ); ?>padding:10px 0 11px;">
+								<strong style="font-weight:600;"><?php echo esc_html( $log['title'] ); ?></strong>
 								<?php if ( 'auto' === $log['source'] ) : ?>
-									<span style="background:#eff6ff;color:#1d4ed8;font-size:10px;padding:1px 6px;border-radius:4px;margin-left:6px;">AUTO</span>
+									<span style="font-size:13px;color:<?php echo esc_attr( $muted ); ?>;"><?php esc_html_e( '(automatic)', 'maintenance-report-pro' ); ?></span>
+								<?php endif; ?>
+								<?php if ( ! empty( $log['description'] ) ) : ?>
+									<br><span style="color:<?php echo esc_attr( $muted ); ?>;"><?php echo nl2br( esc_html( $log['description'] ) ); ?></span>
 								<?php endif; ?>
 							</td>
 						</tr>
 					<?php endforeach; ?>
 				</table>
 			<?php endif; ?>
+			<?php if ( $bruteforce_ips ) : ?>
+				<div style="<?php echo esc_attr( $text . $line ); ?>padding-top:11px;"><?php
+					echo esc_html( sprintf(
+						/* translators: 1: number of brute-force attempts, 2: number of IP addresses */
+						__( 'Brute-force login attempts detected: %1$d, from %2$d IP address(es).', 'maintenance-report-pro' ),
+						count( $bruteforce_ips ),
+						count( array_unique( $bruteforce_ips ) )
+					) );
+				?></div>
+			<?php endif; ?>
 		</td>
 	</tr>
 
-	<!-- ===== FOOTER ===== -->
+	<!-- Footer -->
 	<tr>
-		<td style="padding:28px 36px;background:#0f172a;margin-top:20px;">
-			<table role="presentation" width="100%" cellpadding="0" cellspacing="0">
-				<tr>
-					<td style="color:#cbd5e1;font-size:12px;line-height:1.7;">
-						<strong style="color:#ffffff;"><?php echo esc_html( $s['company_name'] ); ?></strong><br>
-						<?php echo esc_html( $s['footer_text'] ); ?><br>
-						<span style="color:#64748b;">Report generated on <?php echo esc_html( date_i18n( 'F j, Y \a\t g:i a', strtotime( $period['generated'] ) ) ); ?> · <a href="<?php echo esc_url( $data['site']['url'] ); ?>" style="color:#60a5fa;text-decoration:none;"><?php echo esc_html( $data['site']['url'] ); ?></a></span>
-					</td>
-				</tr>
-			</table>
+		<td class="px sec" style="padding:36px 40px;">
+			<div style="<?php echo esc_attr( $quiet ); ?>border-top:2px solid <?php echo esc_attr( $primary ); ?>;padding-top:18px;line-height:1.6;">
+				<strong style="font-size:15px;font-weight:600;color:<?php echo esc_attr( $ink ); ?>;"><?php echo esc_html( $s['company_name'] ); ?></strong><br>
+				<?php if ( ! empty( $s['footer_text'] ) ) : ?>
+					<?php echo esc_html( $s['footer_text'] ); ?><br>
+				<?php endif; ?>
+				<?php
+				/* translators: %s: date and time */
+				echo esc_html( sprintf( __( 'Report generated on %s', 'maintenance-report-pro' ), date_i18n( 'F j, Y, g:i a', strtotime( $period['generated'] ) ) ) );
+				?>
+				<br><a href="<?php echo esc_url( $data['site']['url'] ); ?>" style="color:<?php echo esc_attr( $muted ); ?>;"><?php echo esc_html( $data['site']['url'] ); ?></a>
+			</div>
 		</td>
 	</tr>
 
 </table>
-</center>
+</td></tr></table>
 </body>
 </html>

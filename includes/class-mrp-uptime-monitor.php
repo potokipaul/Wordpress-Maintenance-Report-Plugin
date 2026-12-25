@@ -5,13 +5,14 @@
  * How it works:
  *  - A WP-cron event ("mrp_heartbeat") runs every 5 minutes and stores the
  *    timestamp of the last successful run.
- *  - On each heartbeat we look at the gap since the previous heartbeat. If the
- *    gap is much larger than expected, the site/cron was likely down, so we log
- *    the estimated downtime minutes.
+ *  - WP-cron only runs when the site has visitors, so on its own a gap between
+ *    heartbeats may simply mean "no traffic". Gaps are therefore only counted as
+ *    downtime when the "server_cron" setting says a real cron job is running.
  *  - Admins can also log downtime manually (e.g. host maintenance).
- *  - Uptime % for a month = (total minutes - downtime minutes) / total minutes.
+ *  - Uptime % = (monitored minutes - downtime minutes) / monitored minutes. When
+ *    nothing was measured or logged it is 100%.
  *
- * Note: a true full-server outage can't be self-detected in real time (WP isn't
+ * Note: a full-server outage can't be self-detected in real time (WP isn't
  * running), but the heartbeat gap detection captures it on recovery.
  *
  * @package MaintenanceReportPro
@@ -30,7 +31,6 @@ class MRP_Uptime_Monitor {
 
 	/**
 	 * Gap (seconds) above which we treat the difference as downtime.
-	 * Allows some slack because WP-cron is traffic-dependent.
 	 */
 	const DOWNTIME_THRESHOLD = 1800; // 30 minutes.
 
@@ -39,7 +39,7 @@ class MRP_Uptime_Monitor {
 	 */
 	public function init() {
 		// Custom 5-minute schedule.
-		add_filter( 'cron_schedules', array( $this, 'add_schedule' ) );
+		add_filter( 'cron_schedules', array( __CLASS__, 'add_schedule' ) );
 		add_action( 'mrp_heartbeat', array( $this, 'heartbeat' ) );
 	}
 
@@ -49,7 +49,7 @@ class MRP_Uptime_Monitor {
 	 * @param array $schedules Existing schedules.
 	 * @return array
 	 */
-	public function add_schedule( $schedules ) {
+	public static function add_schedule( $schedules ) {
 		if ( ! isset( $schedules['mrp_five_minutes'] ) ) {
 			$schedules['mrp_five_minutes'] = array(
 				'interval' => self::INTERVAL,
@@ -60,40 +60,62 @@ class MRP_Uptime_Monitor {
 	}
 
 	/**
-	 * Heartbeat handler: detect gaps and record downtime.
+	 * Whether heartbeat gaps can be trusted to mean downtime.
 	 *
-	 * The heartbeat baseline is reset at the start of each calendar month so the
-	 * uptime calculation always reflects the current reporting period and a gap
-	 * that spans a month boundary is not counted twice.
+	 * @return bool
+	 */
+	public static function is_enabled() {
+		$settings = wp_parse_args( get_option( 'mrp_settings', array() ), MRP_Activator::default_settings() );
+		return ! empty( $settings['server_cron'] );
+	}
+
+	/**
+	 * Heartbeat handler: detect gaps and record downtime.
 	 */
 	public function heartbeat() {
-		$now         = time();
-		$last        = (int) get_option( 'mrp_last_heartbeat', 0 );
-		$this_month  = current_time( 'Y_m' );
-		$last_month  = get_option( 'mrp_heartbeat_month', '' );
+		$now  = time();
+		$last = (int) get_option( 'mrp_last_heartbeat', 0 );
 
-		// New month detected: reset the baseline and skip gap detection this run.
-		if ( $last_month !== $this_month ) {
-			update_option( 'mrp_heartbeat_month', $this_month, false );
-			update_option( 'mrp_last_heartbeat', $now, false );
-			return;
-		}
-
-		if ( $last > 0 ) {
-			$gap = $now - $last;
-			if ( $gap > self::DOWNTIME_THRESHOLD ) {
-				// Downtime detected since the last successful heartbeat.
-				$minutes = (int) round( $gap / 60 );
-				$this->log_event(
-					'down',
-					sprintf( 'Heartbeat gap detected (~%d min). Site or WP-cron was unreachable.', $minutes ),
-					$minutes,
-					gmdate( 'Y-m-d H:i:s', $last )
-				);
-			}
+		if ( ! self::is_enabled() ) {
+			delete_option( 'mrp_monitoring_since' );
+		} elseif ( ! $last || ! get_option( 'mrp_monitoring_since' ) ) {
+			// Monitoring has just been switched on: start measuring from here.
+			update_option( 'mrp_monitoring_since', $now, false );
+		} elseif ( $now - $last > self::DOWNTIME_THRESHOLD ) {
+			$this->record_gap( $last, $now );
 		}
 
 		update_option( 'mrp_last_heartbeat', $now, false );
+	}
+
+	/**
+	 * Store a heartbeat gap as downtime, split at month boundaries so each month's
+	 * report only counts its own share.
+	 *
+	 * @param int $from Unix timestamp.
+	 * @param int $to   Unix timestamp.
+	 */
+	protected function record_gap( $from, $to ) {
+		while ( $from < $to ) {
+			$next_month = ( new DateTimeImmutable( '@' . $from ) )
+				->setTimezone( wp_timezone() )
+				->modify( 'first day of next month' )
+				->setTime( 0, 0 )
+				->getTimestamp();
+			$until      = min( $to, $next_month );
+			$minutes    = (int) round( ( $until - $from ) / 60 );
+
+			if ( $minutes > 0 ) {
+				$this->log_event(
+					'down',
+					/* translators: %d: minutes */
+					sprintf( __( 'No heartbeat for about %d minutes. The site or its cron job was unreachable.', 'maintenance-report-pro' ), $minutes ),
+					$minutes,
+					wp_date( 'Y-m-d H:i:s', $from )
+				);
+			}
+			$from = $until;
+		}
 	}
 
 	/**
@@ -101,7 +123,6 @@ class MRP_Uptime_Monitor {
 	 */
 	public static function reset_heartbeat() {
 		update_option( 'mrp_last_heartbeat', time(), false );
-		update_option( 'mrp_heartbeat_month', current_time( 'Y_m' ), false );
 	}
 
 	/**
@@ -121,8 +142,8 @@ class MRP_Uptime_Monitor {
 			$table,
 			array(
 				'event_type' => sanitize_text_field( $type ),
-				'note'       => sanitize_text_field( $note ),
-				'minutes'    => absint( $minutes ),
+				'note'       => mb_substr( sanitize_text_field( $note ), 0, 255 ),
+				'minutes'    => min( 527040, absint( $minutes ) ), // At most a year.
 				'logged_at'  => $when ? $when : current_time( 'mysql' ),
 			),
 			array( '%s', '%s', '%d', '%s' )
@@ -141,6 +162,23 @@ class MRP_Uptime_Monitor {
 		global $wpdb;
 		$table = $wpdb->prefix . 'mrp_uptime';
 		return (bool) $wpdb->delete( $table, array( 'id' => absint( $id ) ), array( '%d' ) );
+	}
+
+	/**
+	 * Delete several uptime events at once.
+	 *
+	 * @param int[] $ids IDs.
+	 * @return int Number of events deleted.
+	 */
+	public static function delete_many( $ids ) {
+		global $wpdb;
+		$ids = array_unique( array_filter( array_map( 'absint', (array) $ids ) ) );
+		if ( empty( $ids ) ) {
+			return 0;
+		}
+		$table        = $wpdb->prefix . 'mrp_uptime';
+		$placeholders = implode( ',', array_fill( 0, count( $ids ), '%d' ) );
+		return (int) $wpdb->query( $wpdb->prepare( "DELETE FROM {$table} WHERE id IN ({$placeholders})", array_values( $ids ) ) );
 	}
 
 	/**
@@ -192,27 +230,43 @@ class MRP_Uptime_Monitor {
 			)
 		);
 
-		// Total minutes in the month (cap to "now" for the current month so the
-		// percentage isn't diluted by future days).
-		$days_in_month = (int) gmdate( 't', strtotime( $start ) );
-		$month_start   = strtotime( $start );
-		$month_end     = strtotime( $end );
-		$now           = current_time( 'timestamp' );
-		$effective_end = ( $now < $month_end ) ? $now : $month_end;
-		$total_minutes = max( 1, (int) round( ( $effective_end - $month_start ) / 60 ) );
+		$tz          = wp_timezone();
+		$month_start = ( new DateTimeImmutable( $start, $tz ) )->getTimestamp();
+		$month_end   = ( new DateTimeImmutable( $end, $tz ) )->getTimestamp();
+		$until       = min( time(), $month_end );
 
-		$up_minutes = max( 0, $total_minutes - $downtime_minutes );
-		$percent    = round( ( $up_minutes / $total_minutes ) * 100, 2 );
-		if ( $percent > 100 ) {
-			$percent = 100;
+		// Was the heartbeat measuring during any part of this month?
+		$since    = (int) get_option( 'mrp_monitoring_since', 0 );
+		$measured = self::is_enabled() && $since > 0 && $since < $until;
+
+		$percent = 100;
+		if ( $measured || $incidents > 0 ) {
+			$from = $month_start;
+			if ( $measured ) {
+				// Only count time we actually monitored, stretched back to include
+				// any downtime logged by hand before monitoring began.
+				$from  = max( $month_start, $since );
+				$first = $wpdb->get_var(
+					$wpdb->prepare(
+						"SELECT MIN(logged_at) FROM {$table} WHERE event_type = 'down' AND logged_at BETWEEN %s AND %s",
+						$start,
+						$end
+					)
+				);
+				if ( $first ) {
+					$from = min( $from, ( new DateTimeImmutable( $first, $tz ) )->getTimestamp() );
+				}
+			}
+			$total_minutes = max( 1, (int) round( ( $until - $from ) / 60 ) );
+			$up_minutes    = max( 0, $total_minutes - $downtime_minutes );
+			$percent       = round( ( $up_minutes / $total_minutes ) * 100, 2 );
 		}
 
 		return array(
 			'percent'          => $percent,
 			'downtime_minutes' => $downtime_minutes,
 			'incidents'        => $incidents,
-			'total_minutes'    => $total_minutes,
-			'monitoring'       => (bool) get_option( 'mrp_last_heartbeat', 0 ),
+			'monitoring'       => $measured,
 		);
 	}
 

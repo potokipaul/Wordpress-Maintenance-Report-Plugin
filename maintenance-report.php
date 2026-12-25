@@ -1,12 +1,12 @@
 <?php
 /**
- * Plugin Name:       Maintenance Report by Potoki Paul
- * Plugin URI:        https://potokipaul.com/
+ * Plugin Name:       Maintenance Report by Paul Potoki
+ * Plugin URI:        https://potokipaul.com/portfolio/maintenance-report-plugin/
  * Description:        Generates beautiful monthly website maintenance reports (WordPress/theme/plugin update history, content created, uptime, security activity) with charts, full branding, scheduled email delivery and PDF export.
- * Version:           1.1.1
+ * Version:           1.2
  * Requires at least: 5.6
  * Requires PHP:      7.2
- * Author:            Potoki Paul
+ * Author:            Paul Potoki
  * Author URI:        https://potokipaul.com/
  * License:           GPL-2.0-or-later
  * License URI:       https://www.gnu.org/licenses/gpl-2.0.html
@@ -19,7 +19,8 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit; // No direct access.
 }
 
-define( 'MRP_VERSION', '1.1.1' );
+define( 'MRP_VERSION', '1.2' );
+define( 'MRP_DB_VERSION', '1.2.1' ); // Bump whenever tables or stored data need upgrading.
 define( 'MRP_PLUGIN_FILE', __FILE__ );
 define( 'MRP_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'MRP_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
@@ -67,3 +68,22 @@ function mrp_plugin_action_links( $links ) {
 	return $links;
 }
 add_filter( 'plugin_action_links_' . MRP_PLUGIN_BASENAME, 'mrp_plugin_action_links' );
+
+/**
+ * Open "Visit plugin site" on the plugins list in a new tab.
+ *
+ * @param string[] $meta Row meta links.
+ * @param string   $file Plugin the row belongs to.
+ * @return string[]
+ */
+function mrp_plugin_row_meta( $meta, $file ) {
+	if ( MRP_PLUGIN_BASENAME === $file ) {
+		foreach ( $meta as $key => $link ) {
+			if ( false !== strpos( $link, '/portfolio/maintenance-report-plugin/' ) && false === strpos( $link, 'target=' ) ) {
+				$meta[ $key ] = str_replace( '<a ', '<a target="_blank" rel="noopener" ', $link );
+			}
+		}
+	}
+	return $meta;
+}
+add_filter( 'plugin_row_meta', 'mrp_plugin_row_meta', 10, 2 );

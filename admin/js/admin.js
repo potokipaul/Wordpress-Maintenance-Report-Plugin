@@ -1,135 +1,48 @@
-/* Maintenance Report Pro — admin charts & media uploader */
+/* Maintenance Report: admin screens */
 (function ($) {
 	'use strict';
 
 	$(function () {
 
-		/* ---- Chart.js dashboard charts ---- */
-		if (window.mrpData && typeof Chart !== 'undefined') {
+		/* Dashboard: show the chosen month straight away */
+		$('.mrp-period').on('change', function () {
+			this.form.submit();
+		});
 
-			// Health donut
-			var healthEl = document.getElementById('mrpHealthChart');
-			if (healthEl) {
-				new Chart(healthEl, {
-					type: 'doughnut',
-					data: {
-						datasets: [{
-							data: [mrpData.health, 100 - mrpData.health],
-							backgroundColor: [mrpData.healthColor, '#e5e7eb'],
-							borderWidth: 0
-						}]
-					},
-					options: {
-						cutout: '72%',
-						plugins: { legend: { display: false }, tooltip: { enabled: false } }
-					},
-					plugins: [{
-						id: 'centerText',
-						beforeDraw: function (chart) {
-							var ctx = chart.ctx;
-							var w = chart.width, h = chart.height;
-							ctx.save();
-							ctx.font = '700 32px sans-serif';
-							ctx.fillStyle = '#111827';
-							ctx.textAlign = 'center';
-							ctx.textBaseline = 'middle';
-							ctx.fillText(mrpData.health, w / 2, h / 2 - 4);
-							ctx.font = '12px sans-serif';
-							ctx.fillStyle = '#6b7280';
-							ctx.fillText('/ 100', w / 2, h / 2 + 18);
-							ctx.restore();
-						}
-					}]
+		/* Anything that needs a yes/no first */
+		$('.mrp-wrap').on('click', '[data-mrp-confirm]', function () {
+			return window.confirm(this.getAttribute('data-mrp-confirm'));
+		});
+
+		/* Log and downtime lists: select all + delete selected */
+		$('.mrp-bulk-form').each(function () {
+			var $form = $(this);
+			var $all = $form.find('.mrp-select-all');
+			var $boxes = $form.find('tbody input[type="checkbox"]');
+			var $button = $form.find('.mrp-bulk-delete');
+
+			var refresh = function () {
+				var count = $boxes.filter(':checked').length;
+				$button.prop('disabled', !count).text('Delete all selected' + (count ? ' (' + count + ')' : ''));
+				$all.prop({
+					checked: count === $boxes.length,
+					indeterminate: count > 0 && count < $boxes.length
 				});
-			}
+			};
 
-			// Uptime donut
-			var uptimeEl = document.getElementById('mrpUptimeChart');
-			if (uptimeEl) {
-				new Chart(uptimeEl, {
-					type: 'doughnut',
-					data: {
-						datasets: [{
-							data: [mrpData.uptime, Math.max(0, 100 - mrpData.uptime)],
-							backgroundColor: [mrpData.uptimeColor, '#e5e7eb'],
-							borderWidth: 0
-						}]
-					},
-					options: {
-						cutout: '72%',
-						plugins: { legend: { display: false }, tooltip: { enabled: false } }
-					},
-					plugins: [{
-						id: 'uptimeText',
-						beforeDraw: function (chart) {
-							var ctx = chart.ctx, w = chart.width, h = chart.height;
-							ctx.save();
-							ctx.font = '700 26px sans-serif';
-							ctx.fillStyle = '#111827';
-							ctx.textAlign = 'center';
-							ctx.textBaseline = 'middle';
-							ctx.fillText(mrpData.uptime + '%', w / 2, h / 2 - 2);
-							ctx.font = '11px sans-serif';
-							ctx.fillStyle = '#6b7280';
-							ctx.fillText('uptime', w / 2, h / 2 + 18);
-							ctx.restore();
-						}
-					}]
-				});
-			}
+			$all.on('change', function () {
+				$boxes.prop('checked', this.checked);
+				refresh();
+			});
+			$boxes.on('change', refresh);
+			$form.on('submit', function () {
+				var count = $boxes.filter(':checked').length;
+				return window.confirm('Delete ' + count + ' ' + $form.data(count === 1 ? 'one' : 'many') + '? This cannot be undone.');
+			});
+			refresh();
+		});
 
-			// Content bar
-			var contentEl = document.getElementById('mrpContentChart');
-			if (contentEl) {
-				new Chart(contentEl, {
-					type: 'bar',
-					data: {
-						labels: mrpData.contentLabels,
-						datasets: [{
-							label: 'Items created',
-							data: mrpData.contentValues,
-							backgroundColor: '#10b981',
-							borderRadius: 6
-						}]
-					},
-					options: {
-						plugins: { legend: { display: false } },
-						scales: { y: { beginAtZero: true, ticks: { precision: 0 } } }
-					}
-				});
-			}
-
-			// Security bar (only renders metrics that have a value)
-			var secEl = document.getElementById('mrpSecurityChart');
-			if (secEl) {
-				if (mrpData.securityValues && mrpData.securityValues.length) {
-					new Chart(secEl, {
-						type: 'bar',
-						data: {
-							labels: mrpData.securityLabels,
-							datasets: [{
-								label: 'Events',
-								data: mrpData.securityValues,
-								backgroundColor: mrpData.securityColors,
-								borderRadius: 6
-							}]
-						},
-						options: {
-							indexAxis: 'y',
-							plugins: { legend: { display: false } },
-							scales: { x: { beginAtZero: true, ticks: { precision: 0 } } }
-						}
-					});
-				} else {
-					var msg = document.createElement('p');
-					msg.style.cssText = 'color:#9ca3af;font-style:italic;margin:8px 0;';
-					msg.textContent = 'No security activity recorded for this period.';
-					secEl.parentNode.replaceChild(msg, secEl);
-				}
-			}
-		}
-
-		/* ---- Media uploader for logo ---- */
+		/* Settings: media uploader for the logo */
 		var frame;
 		$('#mrp_upload_logo').on('click', function (e) {
 			e.preventDefault();

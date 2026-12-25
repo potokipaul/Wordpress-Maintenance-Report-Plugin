@@ -29,13 +29,13 @@ class MRP_Report {
 	 * @return string
 	 */
 	public function render( $data ) {
-		$s             = $this->settings;
-		$primary       = $s['primary_color'];
-		$accent        = $s['accent_color'];
+		$s       = $this->settings;
+		$primary = $s['primary_color'];
 
 		ob_start();
 		include MRP_PLUGIN_DIR . 'templates/report-template.php';
-		return ob_get_clean();
+		// Indentation is wasted bytes, and Gmail cuts off messages over 102 KB.
+		return preg_replace( '/>\s+</', '> <', ob_get_clean() );
 	}
 
 	/**

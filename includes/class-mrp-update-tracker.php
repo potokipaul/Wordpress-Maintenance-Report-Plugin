@@ -19,9 +19,19 @@ class MRP_Update_Tracker {
 	protected $pre_versions = array();
 
 	/**
+	 * Core version this request started with. Core updates never fire
+	 * "upgrader_pre_install", so it has to be remembered up front.
+	 *
+	 * @var string
+	 */
+	protected $core_version = '';
+
+	/**
 	 * Register hooks.
 	 */
 	public function init() {
+		$this->core_version = isset( $GLOBALS['wp_version'] ) ? $GLOBALS['wp_version'] : '';
+
 		// Capture versions before an upgrade actually runs.
 		add_filter( 'upgrader_pre_install', array( $this, 'capture_pre_versions' ), 10, 2 );
 		// Record after the upgrade completes (covers single + bulk, plugin/theme/core).
@@ -51,10 +61,6 @@ class MRP_Update_Tracker {
 			$this->pre_versions[ 'theme:' . $slug ] = $theme->get( 'Version' );
 		}
 
-		// Snapshot core version.
-		global $wp_version;
-		$this->pre_versions['core'] = $wp_version;
-
 		// Persist temporarily in case object is recreated mid-process.
 		set_transient( 'mrp_pre_versions', $this->pre_versions, HOUR_IN_SECONDS );
 
@@ -68,16 +74,30 @@ class MRP_Update_Tracker {
 	 * @param array       $hook_extra Context: type, action, plugins/themes.
 	 */
 	public function record_update( $upgrader, $hook_extra ) {
-		if ( empty( $hook_extra['action'] ) || 'update' !== $hook_extra['action'] ) {
+		$action = isset( $hook_extra['action'] ) ? $hook_extra['action'] : '';
+		$type   = isset( $hook_extra['type'] ) ? $hook_extra['type'] : '';
+
+		$pre = $this->pre_versions;
+		if ( empty( $pre ) ) {
+			$pre = (array) get_transient( 'mrp_pre_versions' );
+		}
+
+		// Uploading a ZIP over an existing plugin/theme is an "install", but it is
+		// an update as far as the report is concerned.
+		if ( 'install' === $action ) {
+			if ( 'plugin' === $type && is_callable( array( $upgrader, 'plugin_info' ) ) ) {
+				$item = $upgrader->plugin_info();
+			} elseif ( 'theme' === $type && is_callable( array( $upgrader, 'theme_info' ) ) ) {
+				$theme = $upgrader->theme_info();
+				$item  = $theme ? $theme->get_stylesheet() : '';
+			}
+			if ( empty( $item ) || ! isset( $pre[ $type . ':' . $item ] ) ) {
+				return; // Failed, or a brand new install.
+			}
+			$hook_extra[ $type ] = $item;
+		} elseif ( 'update' !== $action ) {
 			return;
 		}
-
-		$pre = get_transient( 'mrp_pre_versions' );
-		if ( empty( $pre ) ) {
-			$pre = $this->pre_versions;
-		}
-
-		$type = isset( $hook_extra['type'] ) ? $hook_extra['type'] : '';
 
 		switch ( $type ) {
 			case 'plugin':
@@ -87,7 +107,7 @@ class MRP_Update_Tracker {
 				$this->record_themes( $hook_extra, $pre );
 				break;
 			case 'core':
-				$this->record_core( $pre );
+				$this->record_core();
 				break;
 		}
 
@@ -156,14 +176,12 @@ class MRP_Update_Tracker {
 
 	/**
 	 * Record a WordPress core update.
-	 *
-	 * @param array $pre Pre-update versions.
 	 */
-	protected function record_core( $pre ) {
+	protected function record_core() {
 		// Re-read fresh core version.
 		require ABSPATH . WPINC . '/version.php'; // sets $wp_version.
 		$to   = isset( $wp_version ) ? $wp_version : get_bloginfo( 'version' );
-		$from = isset( $pre['core'] ) ? $pre['core'] : '';
+		$from = $this->core_version;
 
 		if ( $from === $to || '' === $to ) {
 			return;

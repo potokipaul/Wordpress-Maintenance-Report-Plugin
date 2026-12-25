@@ -6,6 +6,7 @@
  * @var int   $year      Selected year.
  * @var int   $month     Selected month.
  * @var mixed $last_sent Last-sent info.
+ * @var array $settings  Plugin settings.
  *
  * @package MaintenanceReportPro
  */
@@ -21,259 +22,235 @@ $security = $data['security'];
 $health   = $data['health'];
 $core     = $data['core'];
 $uptime   = $data['uptime'];
-$uptime_events = $data['uptime_events'];
+$now      = new DateTimeImmutable( 'now', wp_timezone() );
+$is_now   = $now->format( 'Y-n' ) === $year . '-' . $month;
 
-// Build month selector options for last 12 months.
+// Last 12 months. Counting back from the 1st: "-1 month" from the 31st skips months.
 $months = array();
 for ( $i = 0; $i < 12; $i++ ) {
-	$ts       = strtotime( "-{$i} months", current_time( 'timestamp' ) );
-	$months[] = array(
-		'y'     => (int) gmdate( 'Y', $ts ),
-		'm'     => (int) gmdate( 'n', $ts ),
-		'label' => date_i18n( 'F Y', $ts ),
-	);
+	$first = $now->modify( 'first day of this month' )->modify( "-{$i} months" );
+
+	$months[ $first->format( 'Y-n' ) ] = wp_date( 'F Y', $first->getTimestamp() );
 }
 
-// Chart data for JS.
-$content_labels = array();
-$content_values = array();
-foreach ( $content['by_type'] as $row ) {
-	$content_labels[] = $row['label'];
-	$content_values[] = $row['count'];
-}
-$content_labels[] = __( 'Media', 'maintenance-report-pro' );
-$content_values[] = $content['media'];
-$content_labels[] = __( 'Comments', 'maintenance-report-pro' );
-$content_values[] = $content['comments'];
-
-// Security chart data — only include metrics that have a value (> 0) so unset
-// values are hidden from the chart entirely.
-$security_rows = array(
-	array( 'label' => __( 'Failed logins (blocked)', 'maintenance-report-pro' ), 'value' => (int) $security['failed_logins'], 'color' => '#ef4444' ),
-	array( 'label' => __( 'Brute-force events', 'maintenance-report-pro' ),     'value' => (int) $security['bruteforce'],    'color' => '#f97316' ),
-	array( 'label' => __( 'Security fixes', 'maintenance-report-pro' ),         'value' => (int) $security['security_fix'],  'color' => '#3b82f6' ),
-	array( 'label' => __( 'Malware removed', 'maintenance-report-pro' ),        'value' => (int) $security['malware'],       'color' => '#f59e0b' ),
-	array( 'label' => __( 'Backups', 'maintenance-report-pro' ),                'value' => (int) $security['backup'],        'color' => '#10b981' ),
-);
-$security_labels = array();
-$security_values = array();
-$security_colors = array();
-foreach ( $security_rows as $sr ) {
-	if ( $sr['value'] > 0 ) {
-		$security_labels[] = $sr['label'];
-		$security_values[] = $sr['value'];
-		$security_colors[] = $sr['color'];
+// Everything that was updated, newest first.
+$updates = array();
+foreach ( array(
+	__( 'WordPress', 'maintenance-report-pro' ) => $core['history'],
+	__( 'Plugin', 'maintenance-report-pro' )    => $plugins['history'],
+	__( 'Theme', 'maintenance-report-pro' )     => $themes['history'],
+) as $type => $rows ) {
+	foreach ( $rows as $row ) {
+		$row['type'] = $type;
+		$updates[]   = $row;
 	}
 }
+usort( $updates, function ( $a, $b ) {
+	return strcmp( $b['updated_at'], $a['updated_at'] );
+} );
 
-$msg = isset( $_GET['mrp_msg'] ) ? sanitize_text_field( $_GET['mrp_msg'] ) : '';
+// Activity lists; empty rows are left out.
+$content_rows = array();
+foreach ( $content['by_type'] as $row ) {
+	$content_rows[ $row['label'] ] = (int) $row['count'];
+}
+$content_rows[ __( 'Media uploads', 'maintenance-report-pro' ) ] = (int) $content['media'];
+$content_rows[ __( 'Comments', 'maintenance-report-pro' ) ]      = (int) $content['comments'];
+
+$lists = array(
+	array(
+		'title' => __( 'Content activity', 'maintenance-report-pro' ),
+		'empty' => __( 'Nothing was published or uploaded this month.', 'maintenance-report-pro' ),
+		'rows'  => array_filter( $content_rows ),
+	),
+	array(
+		'title' => __( 'Security', 'maintenance-report-pro' ),
+		'empty' => __( 'No security activity was recorded this month.', 'maintenance-report-pro' ),
+		'rows'  => array_filter( array(
+			__( 'Failed logins', 'maintenance-report-pro' )        => (int) $security['failed_logins'],
+			__( 'Brute-force attempts', 'maintenance-report-pro' ) => (int) $security['bruteforce'],
+			__( 'Security fixes', 'maintenance-report-pro' )       => (int) $security['security_fix'],
+			__( 'Malware removed', 'maintenance-report-pro' )      => (int) $security['malware'],
+			__( 'Backups', 'maintenance-report-pro' )              => (int) $security['backup'],
+		) ),
+	),
+);
+
+$status = array(
+	array( 'WordPress', 'v' . $core['current'], $core['update_available'] ? 1 : 0 ),
+	array(
+		__( 'Plugins', 'maintenance-report-pro' ),
+		/* translators: 1: active plugins, 2: installed plugins */
+		sprintf( __( '%1$d active of %2$d', 'maintenance-report-pro' ), $plugins['active'], $plugins['total'] ),
+		(int) $plugins['pending_count'],
+	),
+	array( __( 'Themes', 'maintenance-report-pro' ), $themes['active'], (int) $themes['pending_count'] ),
+);
+
+$level     = $health['score'] >= 90 ? 'good' : ( $health['score'] >= 75 ? 'fair' : 'poor' );
+$next_slot = MRP_Plugin::next_slot( $settings, $now );
+$view_url  = wp_nonce_url( admin_url( 'admin-post.php?action=mrp_view_report&mrp_year=' . $year . '&mrp_month=' . $month ), 'mrp_view_report' );
+$msg       = isset( $_GET['mrp_msg'] ) ? sanitize_key( $_GET['mrp_msg'] ) : '';
 ?>
 <div class="wrap mrp-wrap">
 
 	<div class="mrp-topbar">
-		<div>
-			<h1 class="mrp-title">📊 Maintenance Report</h1>
-			<p class="mrp-sub">Overview for <strong><?php echo esc_html( $data['period']['label'] ); ?></strong></p>
+		<h1 class="mrp-title"><?php esc_html_e( 'Maintenance Report', 'maintenance-report-pro' ); ?></h1>
+
+		<div class="mrp-actions">
+			<form method="get" action="<?php echo esc_url( admin_url( 'admin.php' ) ); ?>">
+				<input type="hidden" name="page" value="mrp-dashboard">
+				<select name="mrp_period" class="mrp-period" aria-label="<?php esc_attr_e( 'Report month', 'maintenance-report-pro' ); ?>">
+					<?php foreach ( $months as $value => $label ) : ?>
+						<option value="<?php echo esc_attr( $value ); ?>" <?php selected( $value, $year . '-' . $month ); ?>><?php echo esc_html( $label ); ?></option>
+					<?php endforeach; ?>
+				</select>
+				<noscript><button class="button"><?php esc_html_e( 'Show', 'maintenance-report-pro' ); ?></button></noscript>
+			</form>
+			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+				<?php wp_nonce_field( 'mrp_send_test' ); ?>
+				<input type="hidden" name="action" value="mrp_send_test">
+				<input type="hidden" name="mrp_year" value="<?php echo esc_attr( $year ); ?>">
+				<input type="hidden" name="mrp_month" value="<?php echo esc_attr( $month ); ?>">
+				<button type="submit" class="button" data-mrp-confirm="<?php
+					/* translators: 1: month, 2: email addresses */
+					echo esc_attr( sprintf( __( 'Email the %1$s report to %2$s?', 'maintenance-report-pro' ), $data['period']['label'], $settings['recipients'] ) );
+				?>"><?php esc_html_e( 'Email report', 'maintenance-report-pro' ); ?></button>
+			</form>
+			<a class="button button-primary" target="_blank" href="<?php echo esc_url( $view_url ); ?>"><?php esc_html_e( 'View / save PDF', 'maintenance-report-pro' ); ?></a>
 		</div>
-		<form method="get" class="mrp-period-form">
-			<input type="hidden" name="page" value="mrp-dashboard">
-			<select name="mrp_period" onchange="mrpChangePeriod(this)">
-				<?php foreach ( $months as $mo ) :
-					$selected = ( $mo['y'] === $year && $mo['m'] === $month ) ? 'selected' : ''; ?>
-					<option value="<?php echo esc_attr( $mo['y'] . '-' . $mo['m'] ); ?>" <?php echo $selected; ?>><?php echo esc_html( $mo['label'] ); ?></option>
-				<?php endforeach; ?>
-			</select>
-		</form>
 	</div>
 
 	<?php if ( 'sent' === $msg ) : ?>
-		<div class="notice notice-success is-dismissible"><p>✓ Report emailed successfully.</p></div>
+		<div class="notice notice-success is-dismissible"><p><?php esc_html_e( 'Report emailed.', 'maintenance-report-pro' ); ?></p></div>
 	<?php elseif ( 'send_failed' === $msg ) : ?>
-		<div class="notice notice-error is-dismissible"><p>✗ Could not send the email. Check your WordPress mail configuration (SMTP).</p></div>
+		<div class="notice notice-error is-dismissible"><p><?php esc_html_e( 'The email could not be sent. Check the recipients in Settings and your site\'s mail (SMTP) setup.', 'maintenance-report-pro' ); ?></p></div>
 	<?php endif; ?>
 
-	<!-- Action buttons -->
-	<div class="mrp-actions">
-		<a class="button button-primary button-hero" target="_blank"
-			href="<?php echo esc_url( wp_nonce_url( admin_url( 'admin-post.php?action=mrp_view_report&mrp_year=' . $year . '&mrp_month=' . $month ), 'mrp_view_report' ) ); ?>">
-			👁 View / Download PDF
-		</a>
-		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="display:inline;">
-			<?php wp_nonce_field( 'mrp_send_test' ); ?>
-			<input type="hidden" name="action" value="mrp_send_test">
-			<input type="hidden" name="mrp_year" value="<?php echo esc_attr( $year ); ?>">
-			<input type="hidden" name="mrp_month" value="<?php echo esc_attr( $month ); ?>">
-			<button type="submit" class="button button-secondary button-hero">✉ Email this report now</button>
-		</form>
-	</div>
-
-	<?php if ( $last_sent && ! empty( $last_sent['time'] ) ) : ?>
-		<p class="mrp-lastsent">Last email sent: <strong><?php echo esc_html( $last_sent['period'] ); ?></strong> on <?php echo esc_html( date_i18n( 'M j, Y g:i a', strtotime( $last_sent['time'] ) ) ); ?> to <?php echo esc_html( $last_sent['to'] ); ?></p>
-	<?php endif; ?>
-
-	<!-- KPI cards -->
-	<div class="mrp-kpi-grid">
-		<div class="mrp-kpi">
-			<div class="mrp-kpi-icon" style="background:#eff6ff;color:#2563eb;">⬆</div>
-			<div class="mrp-kpi-num"><?php echo (int) $plugins['history_count']; ?></div>
-			<div class="mrp-kpi-label">Plugins updated</div>
-		</div>
-		<div class="mrp-kpi">
-			<div class="mrp-kpi-icon" style="background:#f0fdf4;color:#16a34a;">🎨</div>
-			<div class="mrp-kpi-num"><?php echo (int) $themes['history_count']; ?></div>
-			<div class="mrp-kpi-label">Themes updated</div>
-		</div>
-		<div class="mrp-kpi">
-			<div class="mrp-kpi-icon" style="background:#fef9c3;color:#ca8a04;">📝</div>
-			<div class="mrp-kpi-num"><?php echo (int) $content['total']; ?></div>
-			<div class="mrp-kpi-label">Posts &amp; pages added</div>
-		</div>
-		<div class="mrp-kpi">
-			<div class="mrp-kpi-icon" style="background:#e0f2fe;color:#0284c7;">📡</div>
-			<div class="mrp-kpi-num"><?php echo esc_html( $uptime['percent'] ); ?>%</div>
-			<div class="mrp-kpi-label">Uptime</div>
-		</div>
-		<div class="mrp-kpi">
-			<div class="mrp-kpi-icon" style="background:#fee2e2;color:#dc2626;">🔑</div>
-			<div class="mrp-kpi-num"><?php echo (int) $security['failed_logins']; ?></div>
-			<div class="mrp-kpi-label">Failed logins (blocked)</div>
-		</div>
-		<div class="mrp-kpi">
-			<div class="mrp-kpi-icon" style="background:#ede9fe;color:#7c3aed;">🔧</div>
-			<div class="mrp-kpi-num"><?php echo (int) $security['security_fix']; ?></div>
-			<div class="mrp-kpi-label">Security fixes</div>
-		</div>
-	</div>
-
-	<!-- Charts row -->
-	<div class="mrp-cards-row">
-		<div class="mrp-card">
-			<h2>Site Health</h2>
-			<div class="mrp-health">
-				<canvas id="mrpHealthChart" width="180" height="180"></canvas>
-				<div class="mrp-health-meta">
-					<div class="mrp-grade" style="color:<?php echo $health['score'] >= 90 ? '#16a34a' : ( $health['score'] >= 75 ? '#d97706' : '#dc2626' ); ?>"><?php echo esc_html( $health['grade'] ); ?></div>
-					<ul>
-						<?php if ( empty( $health['reasons'] ) ) : ?>
-							<li>✓ Everything is up to date.</li>
-						<?php else : foreach ( $health['reasons'] as $r ) : ?>
-							<li>• <?php echo esc_html( $r ); ?></li>
-						<?php endforeach; endif; ?>
-					</ul>
-				</div>
+	<section class="mrp-card mrp-summary">
+		<div class="mrp-health mrp-<?php echo esc_attr( $level ); ?>">
+			<svg class="mrp-ring" viewBox="0 0 100 100" role="img" aria-label="<?php echo esc_attr( sprintf( __( 'Health score: %d out of 100', 'maintenance-report-pro' ), $health['score'] ) ); ?>">
+				<circle cx="50" cy="50" r="44" pathLength="100"/>
+				<circle class="mrp-ring-value" cx="50" cy="50" r="44" pathLength="100" stroke-dasharray="<?php echo (int) $health['score']; ?> 100" transform="rotate(-90 50 50)"/>
+				<text x="50" y="51" text-anchor="middle" dominant-baseline="middle"><?php echo (int) $health['score']; ?></text>
+			</svg>
+			<div>
+				<h2><?php esc_html_e( 'Site health', 'maintenance-report-pro' ); ?></h2>
+				<p class="mrp-grade"><?php echo esc_html( $health['grade'] ); ?></p>
+				<p class="mrp-muted"><?php echo esc_html( $health['reasons'] ? implode( '. ', $health['reasons'] ) . '.' : __( 'Everything is up to date.', 'maintenance-report-pro' ) ); ?></p>
 			</div>
 		</div>
 
-		<div class="mrp-card">
-			<h2>Content Activity</h2>
-			<canvas id="mrpContentChart" height="180"></canvas>
-		</div>
-	</div>
-
-	<div class="mrp-cards-row">
-		<div class="mrp-card">
-			<h2>Security &amp; Failed Logins</h2>
-			<canvas id="mrpSecurityChart" height="200"></canvas>
-		</div>
-		<div class="mrp-card mrp-card-narrow">
-			<h2>Uptime</h2>
-			<div style="text-align:center;">
-				<canvas id="mrpUptimeChart" width="170" height="170" style="max-width:170px;margin:0 auto;"></canvas>
+		<dl class="mrp-stats">
+			<div>
+				<dt><?php esc_html_e( 'Updates installed', 'maintenance-report-pro' ); ?></dt>
+				<dd><?php echo esc_html( number_format_i18n( count( $updates ) ) ); ?></dd>
 			</div>
-			<table class="mrp-table" style="margin-top:10px;">
-				<tr><td class="mrp-muted">Downtime</td><td class="mrp-right"><strong><?php echo esc_html( MRP_Uptime_Monitor::humanize( $uptime['downtime_minutes'] ) ); ?></strong></td></tr>
-				<tr><td class="mrp-muted">Incidents</td><td class="mrp-right"><strong><?php echo (int) $uptime['incidents']; ?></strong></td></tr>
-				<tr><td class="mrp-muted">Monitoring</td><td class="mrp-right"><?php echo $uptime['monitoring'] ? '<span class="mrp-badge mrp-badge-ok">Active</span>' : '<span class="mrp-badge mrp-badge-warn">Pending</span>'; ?></td></tr>
-			</table>
-		</div>
-	</div>
+			<div>
+				<dt><?php esc_html_e( 'Posts and pages', 'maintenance-report-pro' ); ?></dt>
+				<dd><?php echo esc_html( number_format_i18n( $content['total'] ) ); ?></dd>
+			</div>
+			<div>
+				<dt><?php esc_html_e( 'Failed logins', 'maintenance-report-pro' ); ?></dt>
+				<dd><?php echo esc_html( number_format_i18n( $security['failed_logins'] ) ); ?></dd>
+			</div>
+			<div>
+				<dt><?php esc_html_e( 'Uptime', 'maintenance-report-pro' ); ?></dt>
+				<dd><?php echo esc_html( $uptime['percent'] ); ?>%</dd>
+				<?php if ( $uptime['downtime_minutes'] ) : ?>
+					<dd class="mrp-muted"><?php echo esc_html( sprintf( __( '%s down', 'maintenance-report-pro' ), MRP_Uptime_Monitor::humanize( $uptime['downtime_minutes'] ) ) ); ?></dd>
+				<?php endif; ?>
+			</div>
+		</dl>
+	</section>
 
-	<!-- Updates performed (history) -->
-	<div class="mrp-card">
-		<h2>Updates Performed This Month</h2>
-		<?php
-		$all_history = array_merge(
-			array_map( function ( $h ) { $h['_t'] = 'WordPress'; return $h; }, $core['history'] ),
-			array_map( function ( $h ) { $h['_t'] = 'Plugin'; return $h; }, $plugins['history'] ),
-			array_map( function ( $h ) { $h['_t'] = 'Theme'; return $h; }, $themes['history'] )
-		);
-		usort( $all_history, function ( $a, $b ) { return strcmp( $b['updated_at'], $a['updated_at'] ); } );
-		?>
-		<?php if ( empty( $all_history ) ) : ?>
-			<p class="mrp-muted">No WordPress, plugin or theme updates were recorded this month. (Update history is recorded automatically from the moment the plugin is active — past updates won't appear.)</p>
-		<?php else : ?>
+	<div class="mrp-grid">
+		<section class="mrp-card">
+			<h2><?php esc_html_e( 'Updates installed', 'maintenance-report-pro' ); ?></h2>
+			<?php if ( empty( $updates ) ) : ?>
+				<p class="mrp-muted"><?php esc_html_e( 'No updates were recorded this month. Updates are tracked from the moment this plugin is active.', 'maintenance-report-pro' ); ?></p>
+			<?php else : ?>
+				<table class="mrp-table">
+					<thead>
+						<tr>
+							<th><?php esc_html_e( 'Name', 'maintenance-report-pro' ); ?></th>
+							<th><?php esc_html_e( 'Version', 'maintenance-report-pro' ); ?></th>
+							<th class="mrp-right"><?php esc_html_e( 'Date', 'maintenance-report-pro' ); ?></th>
+						</tr>
+					</thead>
+					<tbody>
+						<?php foreach ( $updates as $u ) : ?>
+							<tr>
+								<td><strong><?php echo esc_html( $u['item_name'] ); ?></strong><?php if ( 'core' !== $u['item_type'] ) : ?> <span class="mrp-muted"><?php echo esc_html( $u['type'] ); ?></span><?php endif; ?></td>
+								<td class="mrp-num"><span class="mrp-muted"><?php echo esc_html( $u['version_from'] ); ?> →</span> <?php echo esc_html( $u['version_to'] ); ?></td>
+								<td class="mrp-right mrp-muted mrp-nowrap"><?php echo esc_html( date_i18n( 'M j', strtotime( $u['updated_at'] ) ) ); ?></td>
+							</tr>
+						<?php endforeach; ?>
+					</tbody>
+				</table>
+			<?php endif; ?>
+		</section>
+
+		<section class="mrp-card">
+			<h2><?php esc_html_e( 'Pending updates', 'maintenance-report-pro' ); ?></h2>
 			<table class="mrp-table">
-				<thead><tr><th>Date</th><th>Type</th><th>Name</th><th class="mrp-right">From → To</th></tr></thead>
-				<tbody>
-				<?php foreach ( $all_history as $h ) : ?>
+				<?php foreach ( $status as list( $name, $detail, $pending ) ) : ?>
 					<tr>
-						<td class="mrp-muted"><?php echo esc_html( date_i18n( 'M j, Y', strtotime( $h['updated_at'] ) ) ); ?></td>
-						<td><span class="mrp-badge" style="background:#eef2ff;color:#3730a3;"><?php echo esc_html( $h['_t'] ); ?></span></td>
-						<td><strong><?php echo esc_html( $h['item_name'] ); ?></strong></td>
-						<td class="mrp-right"><?php echo esc_html( $h['version_from'] ); ?> → <strong style="color:#16a34a;"><?php echo esc_html( $h['version_to'] ); ?></strong></td>
+						<td><strong><?php echo esc_html( $name ); ?></strong><br><span class="mrp-muted"><?php echo esc_html( $detail ); ?></span></td>
+						<td class="mrp-right">
+							<?php if ( $pending ) : ?>
+								<span class="mrp-badge mrp-badge-warn"><?php echo esc_html( sprintf( __( '%d pending', 'maintenance-report-pro' ), $pending ) ); ?></span>
+							<?php else : ?>
+								<span class="mrp-badge mrp-badge-ok"><?php esc_html_e( 'Up to date', 'maintenance-report-pro' ); ?></span>
+							<?php endif; ?>
+						</td>
 					</tr>
 				<?php endforeach; ?>
-				</tbody>
 			</table>
-		<?php endif; ?>
+			<?php if ( ! $is_now ) : ?>
+				<p class="mrp-muted"><?php echo esc_html( sprintf( __( 'Health and pending updates as of %s.', 'maintenance-report-pro' ), date_i18n( 'F j, Y', strtotime( $data['status_as_of'] ) ) ) ); ?></p>
+			<?php elseif ( array_sum( array_column( $status, 2 ) ) && current_user_can( 'update_core' ) ) : ?>
+				<p><a href="<?php echo esc_url( self_admin_url( 'update-core.php' ) ); ?>"><?php esc_html_e( 'Go to Updates', 'maintenance-report-pro' ); ?></a></p>
+			<?php endif; ?>
+		</section>
+
+		<?php foreach ( $lists as $list ) : ?>
+			<section class="mrp-card mrp-half">
+				<h2><?php echo esc_html( $list['title'] ); ?></h2>
+				<?php if ( empty( $list['rows'] ) ) : ?>
+					<p class="mrp-muted"><?php echo esc_html( $list['empty'] ); ?></p>
+				<?php else : ?>
+					<ul class="mrp-bars">
+						<?php foreach ( $list['rows'] as $label => $value ) : ?>
+							<li>
+								<span><?php echo esc_html( $label ); ?></span>
+								<strong><?php echo esc_html( number_format_i18n( $value ) ); ?></strong>
+								<i style="width:<?php echo esc_attr( max( 1, round( $value / max( $list['rows'] ) * 100 ) ) ); ?>%"></i>
+							</li>
+						<?php endforeach; ?>
+					</ul>
+				<?php endif; ?>
+			</section>
+		<?php endforeach; ?>
 	</div>
 
-	<!-- Pending updates summary -->
-	<div class="mrp-card">
-		<h2>Current Status &amp; Pending Updates</h2>
-		<table class="mrp-table">
-			<tr>
-				<td><strong>WordPress Core</strong><br><span class="mrp-muted">v<?php echo esc_html( $core['current'] ); ?></span></td>
-				<td class="mrp-right">
-					<?php if ( $core['update_available'] ) : ?>
-						<span class="mrp-badge mrp-badge-warn">Update to <?php echo esc_html( $core['latest'] ); ?></span>
-					<?php else : ?>
-						<span class="mrp-badge mrp-badge-ok">Up to date</span>
-					<?php endif; ?>
-				</td>
-			</tr>
-			<tr>
-				<td><strong>Plugins</strong><br><span class="mrp-muted"><?php echo (int) $plugins['active']; ?> active / <?php echo (int) $plugins['total']; ?> installed</span></td>
-				<td class="mrp-right">
-					<?php if ( $plugins['pending_count'] ) : ?>
-						<span class="mrp-badge mrp-badge-warn"><?php echo (int) $plugins['pending_count']; ?> pending</span>
-					<?php else : ?>
-						<span class="mrp-badge mrp-badge-ok">All up to date</span>
-					<?php endif; ?>
-				</td>
-			</tr>
-			<tr>
-				<td><strong>Themes</strong><br><span class="mrp-muted">Active: <?php echo esc_html( $themes['active'] ); ?></span></td>
-				<td class="mrp-right">
-					<?php if ( $themes['pending_count'] ) : ?>
-						<span class="mrp-badge mrp-badge-warn"><?php echo (int) $themes['pending_count']; ?> pending</span>
-					<?php else : ?>
-						<span class="mrp-badge mrp-badge-ok">All up to date</span>
-					<?php endif; ?>
-				</td>
-			</tr>
-		</table>
-	</div>
-
+	<p class="mrp-muted mrp-delivery">
+		<?php
+		if ( empty( $settings['auto_email'] ) ) {
+			esc_html_e( 'Automatic emails are off.', 'maintenance-report-pro' );
+		} else {
+			/* translators: 1: month, 2: date */
+			echo esc_html( sprintf( __( 'The %1$s report will be emailed on %2$s.', 'maintenance-report-pro' ), wp_date( 'F', $next_slot['period']->getTimestamp() ), wp_date( 'F j', $next_slot['due']->getTimestamp() ) ) );
+		}
+		if ( is_array( $last_sent ) && ! empty( $last_sent['time'] ) ) {
+			$sent_on = date_i18n( 'F j', strtotime( $last_sent['time'] ) );
+			echo ' ' . esc_html( empty( $last_sent['ok'] )
+				/* translators: 1: month, 2: date */
+				? sprintf( __( 'The last attempt (%1$s, on %2$s) failed.', 'maintenance-report-pro' ), $last_sent['period'], $sent_on )
+				/* translators: 1: month, 2: date, 3: email addresses */
+				: sprintf( __( 'Last sent: %1$s, on %2$s, to %3$s.', 'maintenance-report-pro' ), $last_sent['period'], $sent_on, $last_sent['to'] ) );
+		}
+		?>
+		<a href="<?php echo esc_url( admin_url( 'admin.php?page=mrp-settings' ) ); ?>"><?php esc_html_e( 'Change in Settings', 'maintenance-report-pro' ); ?></a>
+	</p>
 </div>
-
-<script>
-window.mrpData = {
-	health: <?php echo (int) $health['score']; ?>,
-	healthColor: "<?php echo $health['score'] >= 90 ? '#16a34a' : ( $health['score'] >= 75 ? '#d97706' : '#dc2626' ); ?>",
-	contentLabels: <?php echo wp_json_encode( $content_labels ); ?>,
-	contentValues: <?php echo wp_json_encode( array_map( 'intval', $content_values ) ); ?>,
-	securityLabels: <?php echo wp_json_encode( $security_labels ); ?>,
-	securityValues: <?php echo wp_json_encode( $security_values ); ?>,
-	securityColors: <?php echo wp_json_encode( $security_colors ); ?>,
-	uptime: <?php echo (float) $uptime['percent']; ?>,
-	uptimeColor: "<?php echo $uptime['percent'] >= 99.5 ? '#10b981' : ( $uptime['percent'] >= 98 ? '#f59e0b' : '#ef4444' ); ?>"
-};
-function mrpChangePeriod(sel){
-	var parts = sel.value.split('-');
-	var url = new URL(window.location.href);
-	url.searchParams.set('mrp_year', parts[0]);
-	url.searchParams.set('mrp_month', parts[1]);
-	window.location.href = url.toString();
-}
-</script>
